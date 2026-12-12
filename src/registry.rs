@@ -9,9 +9,12 @@ use std::sync::Arc;
 use futures_util::future::BoxFuture;
 use serde_json::Value as Json;
 
+use crate::SchemaError;
 use crate::datasource::{AuthUser, Context, Row};
 use crate::error::Result;
+use crate::lifecycle::{AstHook, ExecutionHooks, LifecycleFactory, ManipulateAST};
 use crate::query::QuerySpec;
+use crate::schema::extensions::{DirectiveExtension, Middleware, Next};
 
 /// Engine settings. The `laravel` feature fills them from the `lighthouse` config section.
 #[derive(Debug, Clone, PartialEq)]
@@ -36,6 +39,8 @@ pub struct Settings {
     pub batchload_relations: bool,
     /// The application environment, for `@show` and `@hide`.
     pub environment: String,
+    /// Opt-in parsed-document and structural-validation cache controls.
+    pub document_cache: crate::execution::document_cache::DocumentCacheConfig,
 }
 
 impl Default for Settings {
@@ -51,6 +56,7 @@ impl Default for Settings {
             convert_empty_strings_to_null: true,
             batchload_relations: true,
             environment: "production".to_owned(),
+            document_cache: Default::default(),
         }
     }
 }
@@ -100,6 +106,55 @@ pub(crate) type BuilderFn = Arc<dyn Fn(&mut QuerySpec, &Row) + Send + Sync>;
 pub(crate) type GateFn = Arc<dyn Fn(GateCheck) -> BoxFuture<'static, Result<bool>> + Send + Sync>;
 pub(crate) type SearchFn = Arc<dyn Fn(String) -> BoxFuture<'static, Result<Vec<Json>>> + Send + Sync>;
 pub(crate) type ScalarFn = Arc<dyn Fn(&Json) -> bool + Send + Sync>;
+type ParseScalar = Arc<dyn Fn(&async_graphql::Value) -> Result<Json> + Send + Sync>;
+type SerializeScalar = Arc<dyn Fn(&Json) -> Result<async_graphql::Value> + Send + Sync>;
+
+/// Directional conversion at a named scalar boundary. Callbacks are shared across
+/// requests and must be thread-safe. Parsing runs once per coerced argument leaf,
+/// before that field's middleware/resolver, never as a speculative predicate.
+/// Null bypasses callbacks. Errors follow the normal client/internal error policy;
+/// panics propagate. Callbacks must not perform blocking I/O.
+///
+/// ```
+/// use laravel_lighthouse::{Error, GraphQL, Lighthouse, ScalarCodec};
+/// use async_graphql::Value;
+/// use serde_json::json;
+/// let codec = ScalarCodec::new(
+///     |value| match value {
+///         Value::String(text) => text.parse::<i64>().map(|n| json!(n))
+///             .map_err(|_| Error::client("Expected an integer string")),
+///         _ => Err(Error::client("Expected an integer string")),
+///     },
+///     |domain| domain.as_i64().map(|n| Value::String(n.to_string()))
+///         .ok_or_else(|| Error::internal("Invalid scalar domain")),
+/// );
+/// let schema = GraphQL::build(Lighthouse::new()
+///     .schema_sdl(r#"scalar NumberText type Query { echo(n: NumberText!): NumberText! @field(resolver: "Echo") }"#)
+///     .scalar_codec("NumberText", codec)
+///     .resolver("Echo", |info| async move { Ok(info.args["n"].clone()) }))?;
+/// # Ok::<(), laravel_lighthouse::SchemaError>(())
+/// ```
+#[derive(Clone)]
+pub struct ScalarCodec {
+    pub(crate) parse: ParseScalar,
+    pub(crate) serialize: SerializeScalar,
+}
+
+impl ScalarCodec {
+    /// Bind GraphQL wire input to domain JSON and domain JSON to GraphQL output.
+    /// Use `Error::client` for safe input diagnostics and `Error::internal` for
+    /// invalid domain output. No conversion or rollback occurs at registration.
+    pub fn new<P, S>(parse: P, serialize: S) -> Self
+    where
+        P: Fn(&async_graphql::Value) -> Result<Json> + Send + Sync + 'static,
+        S: Fn(&Json) -> Result<async_graphql::Value> + Send + Sync + 'static,
+    {
+        Self {
+            parse: Arc::new(parse),
+            serialize: Arc::new(serialize),
+        }
+    }
+}
 pub(crate) type GlobalScopeFn = Arc<dyn Fn(&mut QuerySpec) + Send + Sync>;
 pub(crate) type TypeResolverFn = Arc<dyn Fn(&Row) -> Option<String> + Send + Sync>;
 pub(crate) type EventFn = Arc<dyn Fn(Json, Context) -> BoxFuture<'static, Result<()>> + Send + Sync>;
@@ -150,6 +205,9 @@ pub struct Lighthouse {
     pub(crate) searches: HashMap<String, SearchFn>,
     pub(crate) models: HashMap<String, ModelInfo>,
     pub(crate) scalars: HashMap<String, ScalarFn>,
+    pub(crate) scalar_codecs: HashMap<String, ScalarCodec>,
+    pub(crate) scalar_aliases: HashMap<String, String>,
+    pub(crate) document_stores: HashMap<String, Arc<dyn crate::execution::document_cache::DocumentCacheStorage>>,
     pub(crate) morphs: HashMap<String, String>,
     pub(crate) global_scopes: HashMap<String, Vec<(String, GlobalScopeFn)>>,
     pub(crate) type_resolvers: HashMap<String, TypeResolverFn>,
@@ -157,6 +215,18 @@ pub struct Lighthouse {
     pub(crate) builder_methods: HashMap<String, BuilderMethodFn>,
     pub(crate) validators: HashMap<String, ValidatorFn>,
     pub(crate) complexities: HashMap<String, ComplexityFn>,
+    pub(crate) ast_hooks: Vec<AstHook>,
+    pub(crate) lifecycle: Vec<LifecycleFactory>,
+    pub(crate) directives: Vec<DirectiveExtension>,
+    pub(crate) directive_map: HashMap<String, DirectiveExtension>,
+    pub(crate) field_middleware: Vec<Middleware>,
+    pub(crate) subscriptions: HashMap<String, crate::subscriptions::SubscriptionHandler>,
+    pub(crate) subscription_storage: Option<Arc<dyn crate::subscriptions::SubscriptionStorage>>,
+    pub(crate) subscription_broadcaster: Option<Arc<dyn crate::subscriptions::SubscriptionBroadcaster>>,
+    pub(crate) subscription_context: Option<Arc<dyn crate::subscriptions::SubscriptionContext>>,
+    pub(crate) subscription_queue: Option<Arc<dyn crate::subscriptions::SubscriptionQueue>>,
+    pub(crate) queue_subscriptions: bool,
+    pub(crate) subscription_ttl: Option<std::time::Duration>,
 }
 
 impl fmt::Debug for Lighthouse {
@@ -175,6 +245,61 @@ impl Lighthouse {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Register a native handler by field name, or by an explicit `@subscription(class:)` name.
+    /// Later registrations replace earlier handlers with the same exact name.
+    /// Registered names may dispatch without a Subscription SDL root. HTTP
+    /// registration and delivery of stored operations still require a schema field;
+    /// a synchronous publication with no subscribers reports zero acceptances.
+    #[must_use]
+    pub fn subscription(mut self, name: impl Into<String>, handler: crate::subscriptions::SubscriptionHandler) -> Self {
+        self.subscriptions.insert(name.into(), handler);
+        self
+    }
+
+    /// Subscriber retention. Build rejects zero or more than one day.
+    #[must_use]
+    pub fn subscription_ttl(mut self, ttl: std::time::Duration) -> Self {
+        self.subscription_ttl = Some(ttl);
+        self
+    }
+
+    /// Select a queue adapter. Core never substitutes detached in-process work.
+    #[must_use]
+    pub fn subscription_queue(mut self, queue: Arc<dyn crate::subscriptions::SubscriptionQueue>) -> Self {
+        self.subscription_queue = Some(queue);
+        self
+    }
+    /// Default queue policy used only when shouldQueue is omitted or null.
+    #[must_use]
+    pub fn queue_subscriptions(mut self, enabled: bool) -> Self {
+        self.queue_subscriptions = enabled;
+        self
+    }
+
+    /// Select explicit subscriber context serialization and per-delivery restoration.
+    #[must_use]
+    pub fn subscription_context(mut self, context: Arc<dyn crate::subscriptions::SubscriptionContext>) -> Self {
+        self.subscription_context = Some(context);
+        self
+    }
+
+    /// Select bounded subscriber storage. Existing schema clones share this adapter.
+    #[must_use]
+    pub fn subscription_storage(mut self, storage: Arc<dyn crate::subscriptions::SubscriptionStorage>) -> Self {
+        self.subscription_storage = Some(storage);
+        self
+    }
+
+    /// Select the transport for subscription responses. No transport is silently discarded.
+    #[must_use]
+    pub fn subscription_broadcaster(
+        mut self,
+        broadcaster: Arc<dyn crate::subscriptions::SubscriptionBroadcaster>,
+    ) -> Self {
+        self.subscription_broadcaster = Some(broadcaster);
+        self
     }
 
     /// Load the schema from a file. `#import` lines are resolved relative to it.
@@ -201,6 +326,49 @@ impl Lighthouse {
     /// The current settings, to change single fields.
     pub fn settings_mut(&mut self) -> &mut Settings {
         &mut self.settings
+    }
+
+    /// Register a factory invoked once per parsed operation, including each valid batch member.
+    ///
+    /// The shared factory must not retain request-specific state. Put that state in its fresh callbacks.
+    #[must_use]
+    pub fn lifecycle<F>(mut self, factory: F) -> Self
+    where
+        F: Fn() -> ExecutionHooks + Send + Sync + 'static,
+    {
+        self.lifecycle.push(Arc::new(factory));
+        self
+    }
+
+    /// Register a schema mutation, in registration order, after built-in manipulation and before planning.
+    ///
+    /// Hook errors stop the build; no executable schema is returned. Hooks must not block or perform I/O.
+    #[must_use]
+    pub fn manipulate_ast<F>(mut self, hook: F) -> Self
+    where
+        F: Fn(ManipulateAST<'_>) -> Result<(), SchemaError> + Send + Sync + 'static,
+    {
+        self.ast_hooks.push(Arc::new(hook));
+        self
+    }
+
+    /// Wrap every field, in registration order, before field-specific extension middleware.
+    /// Native guards, throttling, input processing and pre-resolution authorization run first. Callback failures propagate unchanged.
+    /// Resolution and external side effects are not rolled back on cancellation or later failure.
+    #[must_use]
+    pub fn field_middleware<F>(mut self, middleware: F) -> Self
+    where
+        F: for<'a> Fn(ResolveInfo, Next<'a>) -> BoxFuture<'a, Result<Json>> + Send + Sync + 'static,
+    {
+        self.field_middleware.push(Arc::new(middleware));
+        self
+    }
+
+    /// Register an executable directive with its SDL contract. Later registrations of the same name win.
+    #[must_use]
+    pub fn directive(mut self, directive: DirectiveExtension) -> Self {
+        self.directives.push(directive);
+        self
     }
 
     /// Register a `@field(resolver: "name")` resolver. The name is matched as written, so both `"Hello"` and
@@ -312,6 +480,75 @@ impl Lighthouse {
     {
         self.scalars.insert(name.into(), Arc::new(validate));
         self
+    }
+
+    /// Configure automatic document caches. `execute(Request)` preserves an
+    /// explicitly supplied AST without parsed-cache I/O. `cached_request` remains
+    /// available for callers that also need explicit source preparation.
+    #[must_use]
+    pub fn document_cache(mut self, config: crate::execution::document_cache::DocumentCacheConfig) -> Self {
+        self.settings.document_cache = config;
+        self
+    }
+
+    /// Register a named process-local document store. The selected config name
+    /// chooses it at schema build; later registrations replace earlier ones.
+    #[must_use]
+    pub fn document_cache_store(
+        mut self,
+        name: impl Into<String>,
+        store: Arc<dyn crate::execution::document_cache::DocumentCacheStorage>,
+    ) -> Self {
+        self.document_stores.insert(name.into(), store);
+        self
+    }
+
+    /// Register a directional codec by scalar or `@scalar(class:)` binding name.
+    /// Later registrations replace earlier codecs. An explicit codec supersedes
+    /// legacy predicates for the same scalar; predicate-only bindings are unchanged.
+    #[must_use]
+    pub fn scalar_codec(mut self, name: impl Into<String>, codec: ScalarCodec) -> Self {
+        self.scalar_codecs.insert(name.into(), codec);
+        self
+    }
+
+    /// Bind a scalar SDL name to a registered codec. Aliases target codec names,
+    /// not other aliases. Missing targets fail schema build. Explicit aliases
+    /// take precedence over `@scalar(class:)` and conventional names.
+    #[must_use]
+    pub fn scalar_alias(mut self, scalar: impl Into<String>, codec: impl Into<String>) -> Self {
+        self.scalar_aliases.insert(scalar.into(), codec.into());
+        self
+    }
+
+    pub(crate) fn scalar_predicate(&self, ty: &crate::schema::TypeDef) -> Option<&ScalarFn> {
+        use crate::schema::HasDirectives;
+        match ty.directive("scalar").and_then(|directive| directive.string("class")) {
+            Some(class) => self
+                .scalars
+                .get(class)
+                .or_else(|| self.scalars.get(class.rsplit(['\\', '/', ':']).next().unwrap_or(class))),
+            None => self.scalars.get(&ty.name),
+        }
+    }
+
+    pub(crate) fn codec_for(&self, document: &crate::schema::Document, name: &str) -> Option<&ScalarCodec> {
+        use crate::schema::HasDirectives;
+        if !matches!(document.get(name).map(|ty| &ty.kind), Some(crate::schema::Kind::Scalar)) {
+            return None;
+        }
+        if let Some(binding) = self.scalar_aliases.get(name) {
+            return self.scalar_codecs.get(binding);
+        }
+        let binding = document
+            .get(name)
+            .and_then(|ty| ty.directive("scalar"))
+            .and_then(|directive| directive.string("class"))
+            .unwrap_or(name);
+        self.scalar_codecs.get(binding).or_else(|| {
+            self.scalar_codecs
+                .get(binding.rsplit(['\\', '/', ':']).next().unwrap_or(binding))
+        })
     }
 
     /// Set the value a model type's rows hold in polymorphic `*_type` columns. The default is the model name in

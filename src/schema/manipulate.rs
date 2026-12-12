@@ -36,13 +36,18 @@ pub struct Pagination {
 ///
 /// [`SchemaError::Definition`] for an invalid pagination or ordering setup, or a reference to an unknown type.
 pub fn manipulate(document: &mut Document, settings: &Settings) -> Result<(), SchemaError> {
+    transform(document, settings)?;
+    check_references(document)
+}
+
+/// Transform once, allowing AST hooks to repair references before the final check.
+pub(crate) fn transform(document: &mut Document, settings: &Settings) -> Result<(), SchemaError> {
     apply_visibility(document, &settings.environment);
     apply_soft_deletes(document);
     apply_nodes(document);
     apply_pagination(document, settings)?;
     apply_order_by(document)?;
-    apply_where_conditions(document)?;
-    check_references(document)
+    apply_where_conditions(document)
 }
 
 fn apply_visibility(document: &mut Document, environment: &str) {
@@ -395,7 +400,7 @@ fn apply_order_by(document: &mut Document) -> Result<(), SchemaError> {
     Ok(())
 }
 
-fn check_references(document: &Document) -> Result<(), SchemaError> {
+pub(crate) fn check_references(document: &Document) -> Result<(), SchemaError> {
     let input_ok = |name: &str| {
         super::document::BUILTIN_SCALARS.contains(&name)
             || document
@@ -411,6 +416,19 @@ fn check_references(document: &Document) -> Result<(), SchemaError> {
 
     if !document.types.contains_key("Query") {
         return Err(SchemaError::definition("The schema must define a Query type."));
+    }
+
+    for definition in document.directive_definitions.values() {
+        for arg in &definition.args {
+            if !input_ok(arg.ty.base()) {
+                return Err(SchemaError::definition(format!(
+                    "The type [{}] of [@{}({}:)] is not defined or is not an input type.",
+                    arg.ty.base(),
+                    definition.name,
+                    arg.name
+                )));
+            }
+        }
     }
 
     for ty in document.types.values() {

@@ -239,6 +239,27 @@ impl LighthouseServiceProvider {
             lighthouse.source = Some(SchemaSource::Path(app.base_path.join(&section.schema_path)));
         }
 
+        if lighthouse.subscription_storage.is_none() {
+            let store = if section.subscription_store.is_empty() {
+                config.cache.default.clone()
+            } else {
+                section.subscription_store.clone()
+            };
+            lighthouse.subscription_storage = Some(Arc::new(super::CacheSubscriptionStorage::new(
+                store,
+                &section.subscription_namespace,
+                section.subscription_capacity,
+            )));
+        }
+        if lighthouse.subscription_broadcaster.is_none() {
+            lighthouse.subscription_broadcaster = Some(Arc::new(super::EchoBroadcaster));
+        }
+        if let Some(enabled) = section.subscription_queue_broadcasts {
+            lighthouse.queue_subscriptions = enabled;
+        }
+        lighthouse
+            .subscription_ttl
+            .get_or_insert(std::time::Duration::from_secs(section.subscription_ttl_seconds));
         let graphql = GraphQL::build(lighthouse).map_err(to_laravel)?;
         let source = LaravelSource::new(self.tables.clone(), section.transactional_mutations);
 
@@ -276,6 +297,10 @@ impl ServiceProvider for LighthouseServiceProvider {
             let uri = section.route_uri.clone();
             let routes = move |route: &mut ::laravel::routing::Router| {
                 route.on(&[Method::GET, Method::POST], &uri, graphql);
+                route.post(&format!("{uri}/subscriptions/auth"), super::subscriptions::authorize);
+                let mut channels = ::laravel::broadcast::Channels::default();
+                channels.private("lighthouse.{id}", super::subscriptions::authorize_native);
+                route.post(&format!("{uri}/subscriptions/native-auth"), channels);
             };
 
             match section.route_group.as_str() {

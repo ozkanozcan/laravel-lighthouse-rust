@@ -1,0 +1,106 @@
+name: Rust CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Rust ${{ matrix.toolchain }} / ${{ matrix.features }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        toolchain: ["1.99.0", stable]
+        features: [core, default]
+    env:
+      # Keep dependency-local toolchain files from selecting another compiler.
+      RUSTUP_TOOLCHAIN: ${{ matrix.toolchain }}
+      CARGO_TERM_COLOR: always
+      CARGO_BUILD_JOBS: "2"
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Inventory exclusive build target
+        id: target
+        run: |
+          python3 - <<'PY'
+          import json, os, pathlib
+          p = pathlib.Path(os.environ['RUNNER_TEMP']) / 'lighthouse-owned-target'
+          print(json.dumps({'reserved_owned_target': str(p), 'run': os.environ['GITHUB_RUN_ID'], 'cleanup_owner': 'job finally'}), flush=True)
+          p.mkdir(exist_ok=False)
+          with open(os.environ['GITHUB_ENV'], 'a', encoding='utf-8') as environment:
+              environment.write(f'CARGO_TARGET_DIR={p}\n')
+          PY
+      - name: Install selected toolchain
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component rustfmt --component clippy
+      - name: Restore reviewed dependency resolution
+        run: cp .github/ci/Cargo.lock Cargo.lock
+      - name: Verify formatting
+        if: matrix.toolchain == 'stable' && matrix.features == 'default'
+        run: cargo fmt --all --check
+      - name: Check, lint and test every target
+        shell: bash
+        env:
+          FEATURE_SET: ${{ matrix.features }}
+        run: |
+          feature_args=()
+          if [[ "$FEATURE_SET" == core ]]; then
+            feature_args+=(--no-default-features)
+          fi
+          cargo check --locked --workspace --all-targets "${feature_args[@]}"
+          cargo clippy --locked --workspace --all-targets "${feature_args[@]}" -- -D unused_must_use -D clippy::let_underscore_must_use -D clippy::unused_result_ok
+          cargo test --locked --workspace --no-fail-fast "${feature_args[@]}" -- --test-threads=1
+      - name: Verify Reverb supervisor cleanup failure paths
+        if: matrix.toolchain == 'stable' && matrix.features == 'default'
+        run: python3 -B .github/ci/test_reverb_interop.py
+      - name: Qualify native Reverb and queued WebSocket delivery
+        if: matrix.toolchain == 'stable' && matrix.features == 'default'
+        run: python3 .github/ci/reverb-interop.py
+      - name: Dispose exclusive build target
+        if: always() && steps.target.outcome == 'success'
+        run: python3 -c 'import json,os,pathlib,shutil; p=pathlib.Path(os.environ["CARGO_TARGET_DIR"]); assert not p.is_symlink(); shutil.rmtree(p); assert not p.exists(); print(json.dumps({"owned_target_removed":str(p)}))'
+
+  drivers:
+    name: Build ${{ matrix.driver }} adapter
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        driver: [postgres, mysql]
+    env:
+      RUSTUP_TOOLCHAIN: stable
+      CARGO_TERM_COLOR: always
+      CARGO_BUILD_JOBS: "2"
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Inventory exclusive build target
+        id: target
+        run: |
+          python3 - <<'PY'
+          import json, os, pathlib
+          p = pathlib.Path(os.environ['RUNNER_TEMP']) / 'lighthouse-owned-target'
+          print(json.dumps({'reserved_owned_target': str(p), 'run': os.environ['GITHUB_RUN_ID'], 'cleanup_owner': 'job finally'}), flush=True)
+          p.mkdir(exist_ok=False)
+          with open(os.environ['GITHUB_ENV'], 'a', encoding='utf-8') as environment:
+              environment.write(f'CARGO_TARGET_DIR={p}\n')
+          PY
+      - name: Install stable toolchain
+        run: rustup toolchain install stable --profile minimal
+      - name: Restore reviewed dependency resolution
+        run: cp .github/ci/Cargo.lock Cargo.lock
+      - name: Check adapter without SQLite defaults
+        env:
+          DRIVER: ${{ matrix.driver }}
+        run: cargo check --locked --no-default-features --features "laravel,$DRIVER" --lib
+      - name: Dispose exclusive build target
+        if: always() && steps.target.outcome == 'success'
+        run: python3 -c 'import json,os,pathlib,shutil; p=pathlib.Path(os.environ["CARGO_TARGET_DIR"]); assert not p.is_symlink(); shutil.rmtree(p); assert not p.exists(); print(json.dumps({"owned_target_removed":str(p)}))'

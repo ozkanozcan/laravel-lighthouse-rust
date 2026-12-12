@@ -4,11 +4,14 @@ mod analysis;
 mod args;
 mod cache;
 mod conditions;
+pub(crate) mod document_cache;
 mod eager;
+mod input;
 mod loader;
 mod nested;
 mod plan;
 mod resolve;
+mod subscriptions;
 mod uploads;
 mod value;
 
@@ -26,8 +29,9 @@ use self::plan::{FieldPlan, plan_field};
 use self::resolve::{Call, Shared, run};
 pub use self::value::Record;
 use self::value::{Enums, date_scalar, to_field_value, to_json, valid_date_input};
-use crate::datasource::{Context, Row};
+use crate::datasource::Context;
 use crate::error::{Error, SchemaError};
+use crate::lifecycle::{ManipulateAST, OperationHooks, StartExecution};
 use crate::registry::{Lighthouse, SchemaSource};
 use crate::schema::{Document, HasDirectives, InputValueDef, Kind, TypeDef, directives, load_schema_file, manipulate};
 
@@ -37,6 +41,7 @@ use crate::schema::{Document, HasDirectives, InputValueDef, Kind, TypeDef, direc
 pub struct GraphQL {
     schema: Schema,
     shared: Arc<Shared>,
+    documents: Arc<document_cache::DocumentCaches>,
 }
 
 impl std::fmt::Debug for GraphQL {
@@ -64,13 +69,6 @@ fn input_value(def: &InputValueDef) -> InputValue {
     }
 
     value
-}
-
-fn row_from_args(args: &async_graphql::dynamic::ObjectAccessor<'_>) -> Row {
-    args.as_index_map()
-        .iter()
-        .map(|(name, value)| (name.to_string(), to_json(value.clone())))
-        .collect()
 }
 
 fn graphql_error(shared: &Shared, error: Error, path: Option<String>) -> async_graphql::Error {
@@ -108,7 +106,15 @@ fn object_field(shared: &Arc<Shared>, plan: FieldPlan) -> Field {
                 context,
                 loader,
                 root,
-                args: row_from_args(&ctx.args),
+                args: match input::coerce(
+                    &shared.document,
+                    &shared.lighthouse,
+                    &plan.field.args,
+                    ctx.args.as_index_map(),
+                ) {
+                    Ok(args) => args,
+                    Err(error) => return Err(graphql_error(&shared, error, None)),
+                },
             };
 
             let path = ctx.path_node.map(|node| node.to_string_vec().join("."));
@@ -151,7 +157,7 @@ impl GraphQL {
     ///
     /// [`SchemaError`] when the schema cannot be read, does not parse, uses an unknown directive or references
     /// something that is not registered (a resolver, scope, gate or search).
-    pub fn build(lighthouse: Lighthouse) -> Result<Self, SchemaError> {
+    pub fn build(mut lighthouse: Lighthouse) -> Result<Self, SchemaError> {
         let sdl = match &lighthouse.source {
             Some(SchemaSource::Path(path)) => load_schema_file(path)?,
             Some(SchemaSource::Sdl(sdl)) => sdl.clone(),
@@ -159,14 +165,36 @@ impl GraphQL {
         };
 
         let mut document = Document::parse(&sdl)?;
-        directives::validate(&document)?;
-        check_type_hooks(&document, &lighthouse)?;
-        manipulate::manipulate(&mut document, &lighthouse.settings)?;
+        crate::schema::extensions::prepare(&mut document, &mut lighthouse)?;
+        if lighthouse.ast_hooks.is_empty() {
+            directives::validate(&document)?;
+            check_type_hooks(&document, &lighthouse)?;
+        }
+        if lighthouse.ast_hooks.is_empty() {
+            manipulate::manipulate(&mut document, &lighthouse.settings)?;
+        } else {
+            manipulate::transform(&mut document, &lighthouse.settings)?;
+        }
+        for hook in &lighthouse.ast_hooks {
+            hook(ManipulateAST {
+                document: &mut document,
+            })?;
+        }
+        if !lighthouse.ast_hooks.is_empty() {
+            crate::schema::extensions::prepare(&mut document, &mut lighthouse)?;
+            manipulate::check_references(&document)?;
+            directives::validate(&document)?;
+            check_type_hooks(&document, &lighthouse)?;
+        }
 
-        if document.types.contains_key("Subscription") {
-            return Err(SchemaError::definition(
-                "Subscriptions are not supported by laravel-lighthouse yet.",
-            ));
+        crate::schema::input_defaults::validate(&document)?;
+        crate::subscriptions::schema::prepare(&document, &mut lighthouse)?;
+
+        if (document.types.contains_key("Subscription") || !lighthouse.subscriptions.is_empty())
+            && lighthouse.subscription_storage.is_none()
+        {
+            lighthouse.subscription_storage =
+                Some(Arc::new(crate::subscriptions::MemorySubscriptionStorage::default()));
         }
 
         let mut plans = Vec::new();
@@ -199,11 +227,21 @@ impl GraphQL {
 
         let document = &shared.document;
         let mutation = document.types.contains_key("Mutation").then_some("Mutation");
-        let mut builder = Schema::build("Query", mutation, None);
+        let subscription = document.types.contains_key("Subscription").then_some("Subscription");
+        let mut builder = Schema::build("Query", mutation, subscription);
         let mut plans = plans.into_iter().peekable();
 
         for ty in document.types.values() {
             builder = match &ty.kind {
+                Kind::Object { .. } if ty.name == "Subscription" => {
+                    let mut subscription = async_graphql::dynamic::Subscription::new(&ty.name);
+                    while plans.peek().is_some_and(|plan| plan.parent == ty.name) {
+                        if let Some(plan) = plans.next() {
+                            subscription = subscription.field(subscriptions::field(&shared, plan));
+                        }
+                    }
+                    builder.register(subscription)
+                }
                 Kind::Object { implements, .. } => {
                     let mut object = Object::new(ty.name.clone());
                     if let Some(description) = &ty.description {
@@ -280,6 +318,18 @@ impl GraphQL {
             };
         }
 
+        let config = shared.lighthouse.settings.document_cache.clone();
+        let store = shared.lighthouse.document_stores.get(&config.store).cloned();
+        if (config.query_enabled || config.validation_enabled) && config.store != "memory" && store.is_none() {
+            return Err(SchemaError::definition(format!(
+                "No document cache store [{}] is registered.",
+                config.store
+            )));
+        }
+        let documents = document_cache::DocumentCaches::new(config, store);
+        if documents.validation_enabled() {
+            builder = builder.extension(document_cache::CacheExtensionFactory(Arc::clone(&documents)));
+        }
         let settings = &shared.lighthouse.settings;
         if let Some(depth) = settings.max_query_depth {
             builder = builder.limit_depth(depth);
@@ -292,16 +342,97 @@ impl GraphQL {
             .finish()
             .map_err(|error| SchemaError::definition(format!("The schema is invalid: {error}")))?;
 
-        Ok(Self { schema, shared })
+        Ok(Self {
+            schema,
+            shared,
+            documents,
+        })
     }
 
-    /// Run a request with a per-request [`Context`].
-    pub async fn execute(&self, request: impl Into<Request>, context: Context) -> Response {
-        let request = request.into();
+    /// Explicitly prepare a source-text request, then pass it to `execute`
+    /// (with variables/operation name added as needed). Normal execution already
+    /// uses the parsed cache automatically when enabled. This helper never
+    /// replaces an existing Request's authoritative parsed document.
+    /// Syntax errors are returned and not cached. Panics in injected code propagate.
+    /// Concurrent cold misses may duplicate parse/validation work; no single-flight
+    /// guarantee is made. Cancellation drops pending storage futures, not external
+    /// writes that a store already completed. This API is not APQ or HTTP middleware.
+    ///
+    /// ```
+    /// use laravel_lighthouse::{Context, DocumentCacheConfig, GraphQL, Lighthouse};
+    /// use serde_json::json;
+    /// async fn execute(context: Context) {
+    ///     let graphql = GraphQL::build(Lighthouse::new()
+    ///         .schema_sdl(r#"type Query { foo: Int! @field(resolver: "Foo") }"#)
+    ///         .document_cache(DocumentCacheConfig {
+    ///             query_enabled: true, validation_enabled: true, ..Default::default()
+    ///         })
+    ///         .resolver("Foo", |_| async { Ok(json!(42)) })).unwrap();
+    ///     let request = graphql.cached_request("{ foo }").await.unwrap();
+    ///     let response = graphql.execute(request, context).await;
+    ///     assert!(response.errors.is_empty());
+    /// }
+    /// ```
+    pub async fn cached_request(&self, source: &str) -> Result<Request, async_graphql::ServerError> {
+        self.documents.request(source).await
+    }
 
-        if let Some(max) = self.shared.lighthouse.settings.max_query_complexity
-            && let Ok(document) = async_graphql::parser::parse_query(&request.query)
+    /// Snapshot actual document work counters shared by this schema's clones.
+    #[must_use]
+    pub fn document_cache_stats(&self) -> document_cache::DocumentCacheStats {
+        self.documents.stats()
+    }
+
+    /// Run a request with a per-request [`Context`]. Parsed source caching is
+    /// automatic when enabled; an already-supplied parsed document is authoritative
+    /// and bypasses query-cache I/O. Validation, limits and authorization stay live.
+    pub async fn execute(&self, request: impl Into<Request>, context: Context) -> Response {
+        self.execute_operation(request.into(), context, None).await
+    }
+
+    async fn execute_operation(
+        &self,
+        mut request: Request,
+        context: Context,
+        payload: Option<serde_json::Value>,
+    ) -> Response {
+        if let Err(error) = self.documents.prepare(&mut request).await {
+            return Response::from_errors(vec![error]);
+        }
+        if !self.shared.lighthouse.lifecycle.is_empty()
+            && let Err(error) = request.parsed_query()
         {
+            return Response::from_errors(vec![error]);
+        }
+        let mut hooks = OperationHooks::new(&self.shared.lighthouse.lifecycle);
+        let started = hooks
+            .start(StartExecution {
+                document: &self.shared.document,
+                request: &request,
+                context: &context,
+            })
+            .await;
+        if started.is_err() {
+            return hooks
+                .finish(
+                    Response::default(),
+                    &context,
+                    self.shared.lighthouse.settings.debug,
+                    started,
+                )
+                .await;
+        }
+
+        let complexity_document = self.shared.lighthouse.settings.max_query_complexity.and_then(|max| {
+            let document = request.parsed_query().cloned();
+            match document {
+                Ok(document) => Some((max, document)),
+                // Without lifecycle hooks the engine still owns reporting parse failures below.
+                // With hooks, the parsed-query gate above already returned any parse error.
+                Err(_) => None,
+            }
+        });
+        if let Some((max, document)) = complexity_document {
             let complexity = analysis::complexity(
                 &self.shared,
                 &document,
@@ -309,23 +440,112 @@ impl GraphQL {
                 &request.variables,
             );
             if complexity > max {
-                return Response::from_errors(vec![async_graphql::ServerError::new(
+                let response = Response::from_errors(vec![async_graphql::ServerError::new(
                     format!("Max query complexity should be {max} but got {complexity}."),
                     None,
                 )]);
+                return hooks
+                    .finish(response, &context, self.shared.lighthouse.settings.debug, Ok(()))
+                    .await;
             }
         }
 
+        let mut context = context;
+        // A caller may reuse resolver context while executing a different schema.
+        // Registration state belongs only to this execution, never its caller.
+        context.subscription = None;
+        context.publisher = Some(self.clone());
+        if self.shared.document.types.contains_key("Subscription") {
+            let operation_name = request.operation_name.clone();
+            let document = match request.parsed_query() {
+                Ok(document) => document.clone(),
+                Err(error) => return Response::from_errors(vec![error]),
+            };
+            context.subscription = Some(Arc::new(crate::subscriptions::Registration {
+                ttl: self
+                    .shared
+                    .lighthouse
+                    .subscription_ttl
+                    .unwrap_or(std::time::Duration::from_secs(300)),
+                payload,
+                document,
+                operation_name,
+                variables: request.variables.clone(),
+                pending: std::sync::Mutex::new(None),
+                response_key: std::sync::Mutex::new(None),
+            }));
+        }
         let loader = loader_for(&context);
-        self.schema.execute(request.data(context).data(loader)).await
+        let mut response = if context.subscription.is_some() {
+            use futures_util::StreamExt;
+            self.schema
+                .execute_stream(request.data(context.clone()).data(loader))
+                .next()
+                .await
+                .unwrap_or_default()
+        } else {
+            self.schema.execute(request.data(context.clone()).data(loader)).await
+        };
+        if let Some(registration) = &context.subscription
+            && registration.pending.lock().expect("operation pending lock").is_some()
+            && response.errors.is_empty()
+            && let Some(key) = registration
+                .response_key
+                .lock()
+                .expect("operation response key lock")
+                .clone()
+        {
+            response.data = async_graphql::Value::Object(
+                [(async_graphql::Name::new(key), async_graphql::Value::Null)]
+                    .into_iter()
+                    .collect(),
+            );
+        }
+        let mut response = hooks
+            .finish(response, &context, self.shared.lighthouse.settings.debug, Ok(()))
+            .await;
+        if let Err(error) = self.commit_registration(&context, &mut response).await {
+            let error = graphql_error(&self.shared, error, None);
+            let mut reported = async_graphql::ServerError::new(error.message, None);
+            reported.extensions = error.extensions;
+            response.errors.push(reported);
+        }
+        response
+    }
+
+    /// Publish a payload to the live subscribers of a registered field.
+    /// Successful transport acceptance is not browser acknowledgment. Partial delivery
+    /// may remain on error or cancellation; retries may duplicate accepted responses.
+    pub async fn broadcast(
+        &self,
+        field: &str,
+        payload: serde_json::Value,
+        should_queue: Option<bool>,
+        context: Context,
+    ) -> crate::Result<crate::subscriptions::BroadcastOutcome> {
+        crate::subscriptions::limits::deadline(self.publish_subscription(field, payload, should_queue, context)).await
     }
 
     /// The `Cache-Control` header value for a request, from the `@cacheControl` directives of the fields it selects:
     /// `max-age=N, public` or `no-cache, private` and so on, as Lighthouse sends it.
     #[must_use]
     pub fn cache_control(&self, query: &str, operation_name: Option<&str>) -> Option<String> {
+        self.documents.record_parse();
         let document = async_graphql::parser::parse_query(query).ok()?;
         Some(analysis::cache_control(&self.shared, &document, operation_name))
+    }
+
+    #[cfg(feature = "laravel")]
+    pub(crate) async fn cache_control_for_request(&self, request: &mut Request) -> Option<String> {
+        if !self.uses_cache_control() || self.documents.prepare(request).await.is_err() {
+            return None;
+        }
+        if !request.has_parsed_query() {
+            self.documents.record_parse();
+        }
+        let operation = request.operation_name.clone();
+        let document = request.parsed_query().ok()?;
+        Some(analysis::cache_control(&self.shared, document, operation.as_deref()))
     }
 
     /// Whether any field of the schema uses `@cacheControl`.
@@ -342,7 +562,9 @@ impl GraphQL {
         let mut tables: Vec<String> = Vec::new();
         let lighthouse = &self.shared.lighthouse;
         for ty in self.shared.document.types.values() {
-            if matches!(ty.kind, Kind::Object { .. }) && !matches!(ty.name.as_str(), "Query" | "Mutation") {
+            if matches!(ty.kind, Kind::Object { .. })
+                && !matches!(ty.name.as_str(), "Query" | "Mutation" | "Subscription")
+            {
                 tables.push(plan::model_for_type(&self.shared.document, lighthouse, &ty.name).table);
             }
         }
@@ -446,6 +668,20 @@ fn scalar(shared: &Arc<Shared>, ty: &TypeDef) -> Result<Scalar, SchemaError> {
         scalar = scalar.description(description.clone());
     }
 
+    if shared.lighthouse.scalar_aliases.contains_key(&ty.name)
+        && shared.lighthouse.codec_for(&shared.document, &ty.name).is_none()
+    {
+        return Err(SchemaError::definition(format!(
+            "No codec is registered for scalar alias [{}].",
+            ty.name
+        )));
+    }
+    if shared.lighthouse.codec_for(&shared.document, &ty.name).is_some() {
+        // Conversion is fallible and may have effects: run it only at the actual
+        // argument/output seam, not during repeated engine predicate checks.
+        return Ok(scalar.input_validator(|_| true).output_validator(|_| true));
+    }
+
     if let Some(kind) = date_scalar(&shared.document, &ty.name) {
         return Ok(scalar.validator(move |value| valid_date_input(kind, value)));
     }
@@ -464,22 +700,14 @@ fn scalar(shared: &Arc<Shared>, ty: &TypeDef) -> Result<Scalar, SchemaError> {
     }
 
     if let Some(class) = ty.directive("scalar").and_then(|directive| directive.string("class")) {
-        let validate = shared
-            .lighthouse
-            .scalars
-            .get(class)
-            .or_else(|| {
-                shared
-                    .lighthouse
-                    .scalars
-                    .get(class.rsplit(['\\', '/', ':']).next().unwrap_or(class))
-            })
-            .cloned()
-            .ok_or_else(|| SchemaError::definition(format!("No scalar [{class}] is registered for [{}].", ty.name)))?;
+        let validate =
+            shared.lighthouse.scalar_predicate(ty).cloned().ok_or_else(|| {
+                SchemaError::definition(format!("No scalar [{class}] is registered for [{}].", ty.name))
+            })?;
         return Ok(scalar.validator(move |value| validate(&to_json(value.clone()))));
     }
 
-    if let Some(validate) = shared.lighthouse.scalars.get(&ty.name).cloned() {
+    if let Some(validate) = shared.lighthouse.scalar_predicate(ty).cloned() {
         return Ok(scalar.validator(move |value| validate(&to_json(value.clone()))));
     }
 

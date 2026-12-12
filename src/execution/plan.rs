@@ -242,6 +242,7 @@ pub(crate) struct FieldPlan {
     pub(crate) validator: Option<String>,
     /// Whether the field only reads an attribute of its parent, with nothing else to do.
     pub(crate) simple: bool,
+    pub(crate) middleware: Vec<crate::schema::extensions::Middleware>,
     /// `@whereAuth(relation: ...)`: only rows related to the signed-in user.
     pub(crate) where_auth: Option<String>,
 }
@@ -547,6 +548,27 @@ fn check_args(
     Ok((rules, hash))
 }
 
+fn model_for_field(document: &Document, lighthouse: &Lighthouse, field: &FieldDef, return_type: &str) -> ModelRef {
+    let model_directive = field
+        .directives()
+        .iter()
+        .filter(|directive| !lighthouse.directive_map.contains_key(&directive.name))
+        .find_map(|directive| directive.string("model").filter(|_| directive.name != "can"));
+    let mut model = match model_directive {
+        Some(class) => model_by_class(lighthouse, class),
+        None => model_for_type(document, lighthouse, return_type),
+    };
+    if model_directive.is_none()
+        && let Some(table) = document
+            .get(return_type)
+            .and_then(|ty| ty.directive("model"))
+            .and_then(|directive| directive.string("table"))
+    {
+        table.clone_into(&mut model.table);
+    }
+    model
+}
+
 /// Plan a field of an object type.
 pub(crate) fn plan_field(
     document: &Document,
@@ -559,28 +581,24 @@ pub(crate) fn plan_field(
         .as_ref()
         .map_or_else(|| field.ty.base().to_owned(), |pagination| pagination.node.clone());
 
-    let model_directive = field
-        .directives()
-        .iter()
-        .find_map(|directive| directive.string("model").filter(|_| directive.name != "can"));
-    let mut model = match model_directive {
-        Some(class) => model_by_class(lighthouse, class),
-        None => model_for_type(document, lighthouse, &return_type),
-    };
-    if model_directive.is_none()
-        && let Some(table) = document
-            .get(&return_type)
-            .and_then(|ty| ty.directive("model"))
-            .and_then(|directive| directive.string("table"))
-    {
-        table.clone_into(&mut model.table);
-    }
+    let mut model = model_for_field(document, lighthouse, field, &return_type);
 
     let mut resolver = None;
     let mut scopes = Vec::new();
     let mut builder = None;
 
     for directive in field.directives() {
+        if let Some(extension) = lighthouse.directive_map.get(&directive.name) {
+            if let Some(found) =
+                extension.bind_resolver(crate::schema::extensions::hydrate(document, directive.clone()))
+            {
+                if resolver.is_some() {
+                    return Err(error(ty, field, "a field can have only one resolver directive."));
+                }
+                resolver = Some(Resolver::Custom(found));
+            }
+            continue;
+        }
         let found = match directive.name.as_str() {
             "all" => Some(Resolver::All),
             "find" => Some(Resolver::Find),
@@ -713,6 +731,25 @@ pub(crate) fn plan_field(
         }
     }
 
+    if ty.name == "Subscription" {
+        if resolver.is_some() || field.has_directive("cache") {
+            return Err(error(
+                ty,
+                field,
+                "subscription fields cannot replace registration with a resolver or result cache",
+            ));
+        }
+        if !lighthouse.subscriptions.contains_key(&field.name) {
+            return Err(error(ty, field, "no native subscription handler is registered"));
+        }
+        if lighthouse.subscription_storage.is_none() {
+            return Err(error(ty, field, "no subscription storage"));
+        }
+        resolver = Some(Resolver::Custom(crate::subscriptions::resolver(
+            lighthouse.subscriptions[&field.name].clone(),
+            lighthouse.subscription_context.clone(),
+        )));
+    }
     let resolver = resolver.unwrap_or_else(|| {
         let attribute = field
             .directive("rename")
@@ -945,13 +982,23 @@ pub(crate) fn plan_field(
     let global_id = field.has_directive("globalId");
     let throttle = field.directive("throttle").cloned();
 
-    let simple = matches!(resolver, Resolver::Attribute(_))
+    let mut middleware = lighthouse.field_middleware.clone();
+    middleware.extend(field.directives.iter().filter_map(|directive| {
+        lighthouse
+            .directive_map
+            .get(&directive.name)
+            .and_then(|extension| extension.bind(crate::schema::extensions::hydrate(document, directive.clone())))
+    }));
+
+    let simple = middleware.is_empty()
+        && matches!(resolver, Resolver::Attribute(_))
         && guards.is_none()
         && cans.is_empty()
         && throttle.is_none()
         && !global_id
         && withs.is_empty()
         && events.is_empty()
+        && !field.has_directive("broadcast")
         && cache.is_none()
         && clear_caches.is_empty();
 
@@ -987,6 +1034,7 @@ pub(crate) fn plan_field(
         clear_caches,
         validator,
         simple,
+        middleware,
         parent: ty.name.clone(),
         field: field.clone(),
         resolver,

@@ -240,7 +240,7 @@ pub trait HasDirectives {
 }
 
 /// An argument or an input field.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct InputValueDef {
     /// The name.
     pub name: String,
@@ -452,6 +452,21 @@ impl HasDirectives for TypeDef {
 /// The names of the built-in scalars.
 pub const BUILTIN_SCALARS: [&str; 5] = ["Int", "Float", "String", "Boolean", "ID"];
 
+/// A directive's SDL contract, retained for validation and executable registration.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DirectiveDefinition {
+    /// The directive name, without `@`.
+    pub name: String,
+    /// The declaration description.
+    pub description: Option<String>,
+    /// The declared arguments, including descriptions, types and defaults.
+    pub args: Vec<InputValueDef>,
+    /// The exact SDL locations. Executable and type-system locations remain distinct.
+    pub locations: Vec<async_graphql::parser::types::DirectiveLocation>,
+    /// Whether multiple occurrences at one location are permitted.
+    pub repeatable: bool,
+}
+
 /// A whole schema document, with `extend` definitions merged into their types.
 #[derive(Debug, Clone, Default)]
 pub struct Document {
@@ -459,6 +474,9 @@ pub struct Document {
     pub types: IndexMap<String, TypeDef>,
     /// The names of directives the schema declares itself with `directive @name`.
     pub declared_directives: Vec<String>,
+    /// Structured declarations in definition order; names alone do not supply executable behavior.
+    pub directive_definitions: IndexMap<String, DirectiveDefinition>,
+    pub(crate) registered_directives: std::collections::HashSet<String>,
     /// The paginated fields, keyed by parent type and field name.
     pub(crate) paginated: std::collections::HashMap<(String, String), super::manipulate::Pagination>,
 }
@@ -473,14 +491,39 @@ impl Document {
     pub fn parse(sdl: &str) -> Result<Self, SchemaError> {
         let parsed =
             async_graphql::parser::parse_schema(sdl).map_err(|error| SchemaError::Syntax(error.to_string()))?;
+        super::parser_checks::validate(&parsed)?;
         let mut document = Self::default();
         let mut extensions = Vec::new();
+        let repeatable_locations = repeatable_locations(sdl);
 
         for definition in parsed.definitions {
             match definition {
                 TypeSystemDefinition::Schema(_) => {}
                 TypeSystemDefinition::Directive(directive) => {
-                    document.declared_directives.push(directive.node.name.node.to_string());
+                    let directive = directive.node;
+                    let name = directive.name.node.to_string();
+                    if document.directive_definitions.contains_key(&name) {
+                        return Err(SchemaError::definition(format!(
+                            "The directive @{name} is defined more than once."
+                        )));
+                    }
+                    document.declared_directives.push(name.clone());
+                    document.directive_definitions.insert(
+                        name.clone(),
+                        DirectiveDefinition {
+                            name,
+                            description: directive.description.map(|text| text.node),
+                            args: directive
+                                .arguments
+                                .iter()
+                                .map(|arg| InputValueDef::from_parser(&arg.node))
+                                .collect(),
+                            locations: directive.locations.iter().map(|location| location.node).collect(),
+                            repeatable: directive.locations.first().is_some_and(|location| {
+                                repeatable_locations.contains(&(location.pos.line, location.pos.column))
+                            }),
+                        },
+                    );
                 }
                 TypeSystemDefinition::Type(ty) => {
                     let ty = ty.node;
@@ -645,6 +688,86 @@ impl Document {
             self.types.insert(ty.name.clone(), ty);
         }
     }
+}
+
+// async-graphql-parser 7.2.1's always-present `repeatable` rule makes is_repeatable
+// true even for an empty match. Recover only this keyword from syntax-validated SDL.
+fn repeatable_locations(sdl: &str) -> std::collections::HashSet<(usize, usize)> {
+    let mut locations = std::collections::HashSet::new();
+    let mut chars = sdl.char_indices().peekable();
+    let (mut line, mut column) = (1, 1);
+    let (mut before, mut previous) = ("", "");
+    fn take(
+        chars: &mut std::iter::Peekable<std::str::CharIndices<'_>>,
+        line: &mut usize,
+        column: &mut usize,
+    ) -> (usize, char) {
+        let item = chars.next().expect("syntax-validated token with lookahead");
+        match item.1 {
+            '\n' => {
+                *line += 1;
+                *column = 1;
+            }
+            '\r' => *column = 1,
+            _ => *column += 1,
+        }
+        item
+    }
+    while let Some(&(start, ch)) = chars.peek() {
+        let position = (line, column);
+        take(&mut chars, &mut line, &mut column);
+        if ch.is_whitespace() || matches!(ch, ',' | '|' | '\u{feff}') {
+            continue;
+        }
+        if ch == '#' {
+            while chars.peek().is_some_and(|(_, ch)| *ch != '\n' && *ch != '\r') {
+                take(&mut chars, &mut line, &mut column);
+            }
+            continue;
+        }
+        if ch == '"' {
+            let mut look = chars.clone();
+            let block = look.next().is_some_and(|(_, ch)| ch == '"') && look.next().is_some_and(|(_, ch)| ch == '"');
+            if block {
+                take(&mut chars, &mut line, &mut column);
+                take(&mut chars, &mut line, &mut column);
+            }
+            while chars.peek().is_some() {
+                let (_, ch) = take(&mut chars, &mut line, &mut column);
+                if ch == '\\' {
+                    take(&mut chars, &mut line, &mut column);
+                } else if ch == '"' {
+                    let mut look = chars.clone();
+                    if !block {
+                        break;
+                    }
+                    if look.next().is_some_and(|(_, ch)| ch == '"') && look.next().is_some_and(|(_, ch)| ch == '"') {
+                        take(&mut chars, &mut line, &mut column);
+                        take(&mut chars, &mut line, &mut column);
+                        break;
+                    }
+                }
+            }
+            before = previous;
+            previous = "string";
+            continue;
+        }
+        if ch.is_ascii_alphabetic() || ch == '_' {
+            while chars
+                .peek()
+                .is_some_and(|(_, ch)| ch.is_ascii_alphanumeric() || *ch == '_')
+            {
+                take(&mut chars, &mut line, &mut column);
+            }
+        }
+        let end = chars.peek().map_or(sdl.len(), |(offset, _)| *offset);
+        if before == "repeatable" && previous == "on" {
+            locations.insert(position);
+        }
+        before = previous;
+        previous = &sdl[start..end];
+    }
+    locations
 }
 
 fn field_from_parser(field: &async_graphql::parser::types::FieldDefinition) -> FieldDef {

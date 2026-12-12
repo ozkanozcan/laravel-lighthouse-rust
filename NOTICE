@@ -1,7 +1,22 @@
 laravel-lighthouse mirrors the schema directives, configuration keys and documented behavior of nuwave/lighthouse
 (https://github.com/nuwave/lighthouse), created by Christopher Moore and Benedikt Franke with many contributors.
-No code was copied; the implementation is new Rust code. The schema in graphql/schema.graphql is Lighthouse's
-default schema. The original is licensed under the MIT License:
+The implementation is written in Rust. Tests and fixtures in tests/core.rs, tests/lifecycle.rs,
+tests/extensions.rs, tests/scalars.rs, tests/document_cache.rs, tests/subscriptions.rs and
+tests/subscriptions_native.rs adapt original Lighthouse sources from v6.72.5, commit
+574cdcfe20331cb8bb8c3a82288a3d78f9656561:
+https://github.com/nuwave/lighthouse/tree/574cdcfe20331cb8bb8c3a82288a3d78f9656561
+See tests/PORTS.md for exact source methods, Rust destinations, material adaptations and remaining work.
+Additional Rust-specific contract tests are distinguished from original-test adaptations there; later
+supplied-AST, subscription-event isolation and real native Reverb/Pusher controls do not add original PHP method ports.
+The closure adds the literal nullable ErrorTest fixture and DateTest provider values; their original MIT
+attribution is unchanged. Test-only Jiff/native transport fixtures do not copy Carbon or application behavior.
+README.md and tests/PORTS.md document the temporary immutable engine fork dependency separately from this
+original Lighthouse attribution. The fork dependency is not a released crates.io API or an attribution change.
+The schema in graphql/schema.graphql is Lighthouse's default schema.
+
+The Rust project's own copyright and MIT license remain in LICENSE. The original Lighthouse copyright
+and complete MIT license below apply to the adapted portions:
+https://github.com/nuwave/lighthouse/blob/574cdcfe20331cb8bb8c3a82288a3d78f9656561/LICENSE
 
 MIT License
 

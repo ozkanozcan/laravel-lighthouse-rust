@@ -72,6 +72,16 @@ impl LighthouseServer {
             .with_ip(request.ip().to_string()))
     }
 
+    pub(crate) async fn subscription_job_context(&self) -> ::laravel::Result<Context> {
+        self.source
+            .prepare(self.graphql.tables())
+            .await
+            .map_err(|error| ::laravel::Error::msg(error.to_string()))?;
+        Ok(Context::new(Arc::clone(&self.source)).with_spawner(Arc::new(|future| {
+            ::laravel::task::spawn(future);
+        })))
+    }
+
     /// Run a GraphQL request in the application's context, outside HTTP, such as from a job or a command.
     pub async fn execute(&self, request: impl Into<async_graphql::Request>, context: Context) -> Value {
         self.graphql.execute_json(request, context).await
@@ -188,12 +198,10 @@ fn place_uploads(operations: &mut Value, map: &serde_json::Map<String, Value>, n
     }
 }
 
-fn respond(server: &LighthouseServer, body: Value, query: Option<(&str, Option<&str>)>) -> Response {
+fn respond(_server: &LighthouseServer, body: Value, cache_control: Option<String>) -> Response {
     let mut response = Response::new(Json(body));
 
-    if let Some((query, operation)) = query
-        && server.graphql.uses_cache_control()
-        && let Some(value) = server.graphql.cache_control(query, operation)
+    if let Some(value) = cache_control
         && let Ok(value) = ::laravel::http::HeaderValue::from_str(&value)
     {
         response
@@ -234,8 +242,7 @@ pub async fn graphql(server: Inject<LighthouseServer>, mut request: Request) -> 
             Some(Err(_)) => return Ok(respond(&server, error_body("The variables are not valid JSON."), None)),
             None => None,
         };
-        let query_text = params.query.clone();
-        let operation_name = params.operation_name.clone();
+
         let operation = Operation {
             query: params.query,
             variables,
@@ -243,8 +250,10 @@ pub async fn graphql(server: Inject<LighthouseServer>, mut request: Request) -> 
             extensions: None,
         };
 
-        let body = server.execute(operation.into_request(), context).await;
-        return Ok(respond(&server, body, Some((&query_text, operation_name.as_deref()))));
+        let mut operation = operation.into_request();
+        let cache_control = server.graphql.cache_control_for_request(&mut operation).await;
+        let body = server.execute(operation, context).await;
+        return Ok(respond(&server, body, cache_control));
     }
 
     request.load_input().await?;
@@ -301,10 +310,10 @@ pub async fn graphql(server: Inject<LighthouseServer>, mut request: Request) -> 
         }
         other => match serde_json::from_value::<Operation>(other) {
             Ok(operation) => {
-                let query_text = operation.query.clone();
-                let operation_name = operation.operation_name.clone();
-                let body = server.execute(operation.into_request(), context).await;
-                Ok(respond(&server, body, Some((&query_text, operation_name.as_deref()))))
+                let mut operation = operation.into_request();
+                let cache_control = server.graphql.cache_control_for_request(&mut operation).await;
+                let body = server.execute(operation, context).await;
+                Ok(respond(&server, body, cache_control))
             }
             Err(_) => Ok(respond(
                 &server,

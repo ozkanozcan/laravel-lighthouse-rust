@@ -107,12 +107,20 @@ pub(crate) fn complexity(
         return 0;
     };
 
+    let mut effective = variables.clone();
+    for variable in &operation.variable_definitions {
+        if !effective.contains_key(&variable.node.name.node)
+            && let Some(default) = &variable.node.default_value
+        {
+            effective.insert(variable.node.name.node.clone(), default.node.clone());
+        }
+    }
     selection_complexity(
         shared,
         &operation.selection_set.node,
         root_type(operation.ty),
         &document.fragments,
-        variables,
+        &effective,
         0,
     )
 }

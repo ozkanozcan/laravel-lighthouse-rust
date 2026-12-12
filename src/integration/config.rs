@@ -50,6 +50,43 @@ pub struct LighthouseConfig {
     /// Batch relation queries (the N+1 dataloader).
     #[env("LIGHTHOUSE_BATCHLOAD_RELATIONS", default = true)]
     pub batchload_relations: bool,
+    /// Automatically cache parsed requests, including native HTTP GET/POST/batches.
+    /// Uses bounded process-local memory unless a named typed store is registered.
+    #[env("LIGHTHOUSE_QUERY_CACHE_ENABLED", default = true)]
+    pub query_cache_enabled: bool,
+    /// Reuse safe structural engine validation while rerunning request-dependent checks.
+    #[env("LIGHTHOUSE_VALIDATION_CACHE_ENABLED", default = false)]
+    pub validation_cache_enabled: bool,
+    /// A registered process-local store, or the bounded built-in `memory` store.
+    #[env("LIGHTHOUSE_DOCUMENT_CACHE_STORE", default = "memory")]
+    pub document_cache_store: String,
+    /// Maximum memory-store entries, shared by both document entry kinds.
+    #[env("LIGHTHOUSE_DOCUMENT_CACHE_CAPACITY", default = 256)]
+    pub document_cache_capacity: usize,
+    /// Source-byte admission bound; larger documents execute uncached.
+    #[env("LIGHTHOUSE_DOCUMENT_CACHE_MAX_BYTES", default = 65536)]
+    pub document_cache_max_bytes: usize,
+    /// Maximum retention in seconds; zero disables retention.
+    #[env("LIGHTHOUSE_DOCUMENT_CACHE_TTL_SECONDS", default = 300)]
+    pub document_cache_ttl_seconds: u64,
+    /// Application invalidation namespace. Rebuild the compiled schema after changes.
+    #[env("LIGHTHOUSE_DOCUMENT_CACHE_NAMESPACE", default = "")]
+    pub document_cache_namespace: String,
+    /// Native subscriber cache store. Empty selects the framework default store.
+    #[env("LIGHTHOUSE_SUBSCRIPTION_STORE", default = "")]
+    pub subscription_store: String,
+    /// Private versioned subscriber ledger namespace; change on incompatible schema updates.
+    #[env("LIGHTHOUSE_SUBSCRIPTION_NAMESPACE", default = "default")]
+    pub subscription_namespace: String,
+    /// Maximum live subscriptions per namespace (hard ceiling 256).
+    #[env("LIGHTHOUSE_SUBSCRIPTION_CAPACITY", default = 256)]
+    pub subscription_capacity: usize,
+    /// Subscriber retention seconds, 1..86400.
+    #[env("LIGHTHOUSE_SUBSCRIPTION_TTL_SECONDS", default = 300)]
+    pub subscription_ttl_seconds: u64,
+    /// Override the builder default queue policy. Explicit shouldQueue always wins.
+    #[env("LIGHTHOUSE_SUBSCRIPTION_QUEUE_BROADCASTS")]
+    pub subscription_queue_broadcasts: Option<bool>,
     /// Build and check the schema when the application boots, so an invalid schema stops the deploy.
     #[env("LIGHTHOUSE_VALIDATE_ON_BOOT", default = false)]
     pub validate_on_boot: bool,
@@ -73,6 +110,15 @@ impl LighthouseConfig {
             convert_empty_strings_to_null: self.convert_empty_strings_to_null,
             batchload_relations: self.batchload_relations,
             environment: environment.to_owned(),
+            document_cache: crate::DocumentCacheConfig {
+                query_enabled: self.query_cache_enabled,
+                validation_enabled: self.validation_cache_enabled,
+                capacity: self.document_cache_capacity,
+                max_document_bytes: self.document_cache_max_bytes,
+                ttl_seconds: self.document_cache_ttl_seconds,
+                store: self.document_cache_store.clone(),
+                namespace: self.document_cache_namespace.clone(),
+            },
         }
     }
 

@@ -231,6 +231,8 @@ pub struct Context {
     pub(crate) ip: Option<String>,
     pub(crate) spawner: Option<Spawner>,
     pub(crate) uploads: Vec<Arc<dyn Any + Send + Sync>>,
+    pub(crate) subscription: Option<Arc<crate::subscriptions::Registration>>,
+    pub(crate) publisher: Option<crate::GraphQL>,
 }
 
 impl Context {
@@ -242,6 +244,8 @@ impl Context {
             ip: None,
             spawner: None,
             uploads: Vec::new(),
+            subscription: None,
+            publisher: None,
         }
     }
 

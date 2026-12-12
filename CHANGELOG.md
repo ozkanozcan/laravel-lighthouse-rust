@@ -4,6 +4,83 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project follows
 [Semantic Versioning](https://semver.org/) (0.x releases may change the API between minor versions).
 
+## [Unreleased]
+
+**Unreleased draft on the declared immutable remote graph.** Current-revision CI results must be inspected before readiness; upstream review and registry release remain separate gates. The temporary
+[async-graphql fork](https://github.com/AKurmaleev/async-graphql/tree/092793e3e3cb3d77054d1ade339e1598c8e31358)
+is pinned to `092793e3e3cb3d77054d1ade339e1598c8e31358`, version `=7.2.1`; engine/parser/value/derive share
+that Git revision. Separate prerequisite commits check formatting/batch results and align released SQLx example
+drivers and handle disconnected WebSocket close/forwarding outcomes without retry, while retaining safe equivalent-schema
+rebuild reuse and all accepted native contracts. Cargo's reviewed
+recovery lock refresh changes four Git identities and eight Windows-only edges versus preceding package
+`b83c48080b34c9f472a86cad3053cf8946a09d68`, within reviewed dependency ranges;
+crate versions/checksums are unchanged. Linux CI is not Windows runtime qualification. Earlier pin
+`d1936e160954249d4e25793bace2508671534a5c` remains historical acceptance evidence. Final acceptance used the declared graph without source overrides, not an uncommitted local
+engine patch. Required APIs are not released on crates.io; registry publication remains blocked until released
+engine APIs or an approved publication solution exists.
+
+Supporting upstream [draft PR #1854](https://github.com/async-graphql/async-graphql/pull/1854) is an **8.x**
+master adaptation at observed head `50aedfd8fc7c64f4968dad79b08c10bb7e169c83`, not this package's dependency.
+Its recorded CI is `action_required` with zero jobs/check runs, not green. No package version bump, upstream merge
+or release is implied. See [README](README.md) and [test provenance](tests/PORTS.md).
+
+### Added
+
+- Five native lifecycle contracts: schema `ManipulateAST`, operation `StartExecution`, `BuildExtensionsResponse`,
+  `ManipulateResult`, `EndExecution`; fresh per-operation callback state, explicit ordinary-error finalization and
+  cancellation limits.
+- Executable field directives/global middleware with consuming continuations, retained definitions/defaults,
+  repeatability, explicit metadata-only registration and opt-in `@field` resolver replacement.
+- Directional `ScalarCodec` parsing/serialization and explicit scalar aliases, preserving legacy predicate-only
+  bindings. Conversion remains per affected field argument, not operation-wide transactional coercion.
+- Automatic parsed-query cache (enabled by default) and opt-in structural-validation reuse, independent controls,
+  named typed stores, bounded memory/TTL/admission and actual-work counters. Opaque entries are process-local and
+  reused across equivalent builds through the same injected store/namespace, with engine-owned typed registry,
+  rule/extension and configuration authority. Mutable predicates/coercion/limits/auth remain live; outages execute cold.
+- Lighthouse-style HTTP Subscription registration/receipts and `@subscription`/`@broadcast`, native registration,
+  channel authorization/filter/resolve callbacks, explicit context restoration, bounded storage and sync/queued
+  publication. Native retaining-cache, legacy/native signed authorization, Echo event and explicit native queue
+  adapters. A finite isolated real native Reverb/Pusher WebSocket test now covers signed join, queued worker
+  delivery, exact payload, unsubscribe and denial; not browser Echo SDK or distributed durability certification.
+- Literal nullable ErrorTest fixture plus DateTest's concrete valid/canonical strings and all four invalid-value
+  provider entries through literal/variable/output execution, preserving native GraphQL null bypass and Carbon adaptation.
+- Pinned original Lighthouse test adaptations and full MIT provenance, separate from added Rust safety/concurrency,
+  queue/transport and engine-completion controls.
+
+### Changed
+
+- Replaced validation-only engine path overrides with the declared temporary immutable 7.2.1 Git fork dependency;
+  coordinated parser/value/derive identities are verified at the same source revision. This enables Git consumers,
+  not safe crates.io publication against ordinary registry 7.2.1.
+- Schema registration now rejects inert/unregistered executable annotations, incompatible definitions/locations,
+  invalid or duplicate directive-use arguments, unsupported schema annotations and recursive omitted-default
+  expansion cycles. Custom metadata cannot silently select native model/table/scope behavior.
+- Subscription registration is committed only after successful field wrappers and lifecycle completion; no receipt
+  precedes successful storage. Subscription-root `@canResolved` / `@can(resolved: true)` is deliberately unsupported.
+- Native subscriber storage rejects built-in discard and all failover configurations; memory remains supported but
+  process-local. Native cache/transport/queue failures use safe package categories, including debug/log paths.
+- Public `Settings` and `LighthouseConfig` gained cache/subscription controls; downstream exhaustive struct literals
+  need updates. Query caching now defaults on, validation reuse defaults off; native document TTL is 300 seconds.
+
+### Fixed
+
+- Engine prerequisite: rejected or cancelled delayed DataLoader tasks release their exact queue generation,
+  wake all queued callers through the documented panic boundary and allow same-loader retries without
+  draining detached accepted batches or newer queues. No generic loader error value is fabricated.
+
+- Linux-native Reverb verification owns Cargo process groups through timeout/interruption and root exit,
+  bounds capture without pipe EOF waits, and rejects unsupported platforms before launch. Real synchronized
+  descendant fixtures verify tree termination and subsequent server/directory cleanup.
+- Native Reverb verification supervisor attempts remaining cleanup after wait, reader or pipe failures;
+  failure-injection tests preserve original error context and reject cleanup failure as success.
+- Alias/non-null bubbling and scalar list-item error completion, including indexed paths and nullable boundaries,
+  through supporting engine completion fixes rather than response rewriting or nullability changes.
+- Nullable object subscription events, root-fragment selection and event-local error accumulation through the
+  supporting engine fix; indexed scalar errors survive publication without contaminating the next clean event.
+- Materialized defaults obey live legacy scalar predicates on warm requests; scalar parsers are not run twice to
+  validate defaults. Complexity now follows the actual supplied AST with both caches off and no lifecycle hooks,
+  including empty-source restored subscription delivery; rejected requests do not run affected resolvers.
+
 ## [0.3.0] - 2026-12-09
 
 ### Changed

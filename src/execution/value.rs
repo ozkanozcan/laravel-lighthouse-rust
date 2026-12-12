@@ -234,7 +234,12 @@ pub(crate) fn to_field_value(
 
             let mut values = Vec::with_capacity(items.len());
             for item_json in items {
-                values.push(to_field_value(shared, item, item_json, model)?.unwrap_or(FieldValue::NULL));
+                values.push(match to_field_value(shared, item, item_json, model) {
+                    Ok(value) => value.unwrap_or(FieldValue::NULL),
+                    // Keep failure at its value boundary; the engine owns alias/index
+                    // paths and nullable-item versus list/root propagation.
+                    Err(error) => FieldValue::error(super::graphql_error(shared, error, None)),
+                });
             }
 
             Ok(Some(FieldValue::list(values)))
@@ -271,6 +276,9 @@ pub(crate) fn to_field_value(
                 }
             }
 
+            if let Some(codec) = shared.lighthouse.codec_for(document, name) {
+                return (codec.serialize)(&json).map(|value| Some(FieldValue::value(value)));
+            }
             Ok(Some(FieldValue::value(coerce_scalar(document, name, json))))
         }
         Ty::NonNull(_) => Err(Error::internal("unexpected nested non-null type")),

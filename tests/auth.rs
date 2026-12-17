@@ -190,3 +190,38 @@ async fn can_family_directives_and_actions() {
         .assert_json_path("data.allUsers.0.posts.0.ownerTitle", "hidden")
         .assert_json_path("data.allUsers.1.posts.0.ownerTitle", "Rust tips");
 }
+
+#[laravel::test]
+async fn request_guard_can_attach_credentials_to_the_original_request() {
+    use laravel::http::Request;
+    use laravel_lighthouse::LighthouseServer;
+
+    struct TokenGuard;
+
+    impl laravel::auth::RequestGuard for TokenGuard {
+        type User = common::User;
+
+        async fn user(&self, request: &mut Request) -> laravel::Result<Option<Self::User>> {
+            let user = common::User::find(1).await?.unwrap();
+            request.extensions_mut().insert(user.id);
+            Ok(Some(user))
+        }
+    }
+
+    let builder = common::configure_with(common::provider().auth_via::<TokenGuard>()).with_services(|services| {
+        services.instance(TokenGuard);
+    });
+    let app = common::app_from(builder).await;
+
+    app.scope(async || {
+        let server = laravel::resolve::<LighthouseServer>().await?;
+        let mut request = Request::from_http(laravel::axum::http::Request::new(laravel::axum::body::Body::empty()));
+        let context = server.context(&mut request).await?;
+
+        assert_eq!(request.extension::<i64>(), Some(&1));
+        assert_eq!(server.execute("{ me { id } }", context).await["data"]["me"]["id"], "1");
+        Ok::<_, laravel::Error>(())
+    })
+    .await
+    .unwrap();
+}

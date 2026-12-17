@@ -14,6 +14,12 @@ All notable changes to this project are documented here. The format follows
   `Lighthouse::lifecycle`. Ordinary errors preserve primary failures and attempt every end callback;
   cancellation drops state without asynchronous finalization or rollback guarantees.
 
+### Changed
+
+- The Laravel integration now requires Laravel Rust 0.4. Applications using Laravel Rust 0.3 should
+  stay on laravel-lighthouse 0.3.x. Direct callers of `LighthouseServer::context` must pass
+  `&mut Request` so request guards can store credentials in the request extensions.
+
 ### Fixed
 
 - AST hooks cannot admit source-authored or forged private Relay resolver markers; admission requires

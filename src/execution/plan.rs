@@ -544,6 +544,15 @@ fn check_args(
             }
         }
 
+        if let Some(directive) = def.directive("whereHasConditions")
+            && directive.args.contains_key("handler")
+        {
+            return Err(SchemaError::definition(format!(
+                "{place}({}:): @whereHasConditions(handler:) is not supported; remove it or use @whereConditions(handler:).",
+                def.name
+            )));
+        }
+
         if let Some(directive) = def.directive("where")
             && let Some(operator) = directive.string("operator")
             && crate::query::Operator::parse(operator).is_none()

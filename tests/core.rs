@@ -341,6 +341,31 @@ fn where_conditions_rejects_unknown_handler_at_schema_build() {
 }
 
 #[test]
+fn where_has_conditions_rejects_a_handler_at_schema_build() {
+    let result = GraphQL::build(
+        Lighthouse::new()
+            .schema_sdl(
+                r#"
+                type User { id: ID! posts: [Post!]! @hasMany }
+                type Post { id: ID! title: String }
+                type Query {
+                    users(where: _ @whereHasConditions(relation: "posts", columns: ["title"], handler: "ValueTwice")): [User!]! @all
+                }
+                "#,
+            )
+            .builder_method("ValueTwice", |_, _| {}),
+    );
+
+    match result {
+        Err(SchemaError::Definition(message)) => assert_eq!(
+            message,
+            "[Query.users](where:): @whereHasConditions(handler:) is not supported; remove it or use @whereConditions(handler:)."
+        ),
+        other => panic!("expected a whereHasConditions handler definition error, got {other:?}"),
+    }
+}
+
+#[test]
 fn where_conditions_rejects_malformed_explicit_handlers() {
     let mut accepted = Vec::new();
     for handler in [

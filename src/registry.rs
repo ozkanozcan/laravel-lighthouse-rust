@@ -463,7 +463,7 @@ impl Lighthouse {
     /// construction, not per request. Omitted input without a default and null input skip the handler.
     ///
     /// The synchronous callback owns payload validation and condition semantics; its unit return cannot report
-    /// GraphQL errors. This handler hook does not apply to `@whereHasConditions`.
+    /// GraphQL errors. `@whereHasConditions(handler:)` is rejected at schema build.
     #[must_use]
     pub fn builder_method<F>(mut self, name: impl Into<String>, method: F) -> Self
     where

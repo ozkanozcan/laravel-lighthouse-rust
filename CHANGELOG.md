@@ -37,6 +37,9 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 
+- Breaking: `@whereConditions(handler:)` must name a registered `builder_method`; schemas with an unknown or
+  malformed handler no longer build. Previously the handler was silently ignored.
+- Breaking: `@whereHasConditions(handler:)` is rejected at schema build instead of being silently ignored.
 - Breaking: `ResolveInfo::parent_type` and `ResolveInfo::field_name` are no longer public fields. Read them with
   `info.parent_type()` and `info.field_name()`. `ResolveInfo` can no longer be built with a struct literal outside
   the crate, so middleware cannot redirect resolution to another field.

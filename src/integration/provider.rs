@@ -59,7 +59,7 @@ fn to_auth_user<U: Serialize + Send + Sync + 'static>(user: Option<U>) -> ::lara
 
 /// The session user, or a guest on a route without a session (the default `none` route group), the way
 /// Lighthouse's `AttemptAuthentication` middleware never rejects a request itself.
-fn resolve_user<U>(request: &Request) -> BoxFuture<'_, ::laravel::Result<Option<AuthUser>>>
+fn resolve_user<U>(request: &mut Request) -> BoxFuture<'_, ::laravel::Result<Option<AuthUser>>>
 where
     U: Authenticatable + Serialize,
 {
@@ -73,7 +73,7 @@ where
 }
 
 /// The user a request guard (such as API tokens) finds, without rejecting guests.
-fn resolve_guard<G>(request: &Request) -> BoxFuture<'_, ::laravel::Result<Option<AuthUser>>>
+fn resolve_guard<G>(request: &mut Request) -> BoxFuture<'_, ::laravel::Result<Option<AuthUser>>>
 where
     G: RequestGuard,
     G::User: Serialize,

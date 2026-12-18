@@ -1,6 +1,6 @@
 [package]
 name = "laravel-lighthouse"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
 rust-version = "1.99"
 license = "MIT"
@@ -40,7 +40,7 @@ mysql = ["laravel", "laravel-rust/database-mysql"]
 search = ["laravel", "laravel-rust/search"]
 
 [dependencies]
-laravel-rust = { version = "0.3", default-features = false, optional = true }
+laravel-rust = { version = "0.4", default-features = false, optional = true }
 async-graphql = { version = "7.2", default-features = false, features = ["dynamic-schema", "dataloader"] }
 base64 = "0.23"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
@@ -56,7 +56,7 @@ tracing = "0.1"
 
 [dev-dependencies]
 # The tests run against the framework's in-memory SQLite whichever backend the crate is built for.
-laravel-rust = { version = "0.3", default-features = false, features = ["database-sqlite"] }
+laravel-rust = { version = "0.4", default-features = false, features = ["database-sqlite"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 
 [[example]]

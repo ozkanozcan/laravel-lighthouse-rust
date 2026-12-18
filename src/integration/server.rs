@@ -11,7 +11,7 @@ use crate::datasource::{AuthUser, Context, DataSource};
 use crate::execution::GraphQL;
 
 /// Reads the signed-in user of a request.
-pub(crate) type UserResolver = for<'a> fn(&'a Request) -> BoxFuture<'a, ::laravel::Result<Option<AuthUser>>>;
+pub(crate) type UserResolver = for<'a> fn(&'a mut Request) -> BoxFuture<'a, ::laravel::Result<Option<AuthUser>>>;
 
 /// The built schema and its data source, as a container singleton. Resolve it with `Inject<LighthouseServer>`.
 #[derive(Clone)]
@@ -49,7 +49,7 @@ impl LighthouseServer {
     /// # Errors
     ///
     /// When reading the user fails.
-    pub async fn context(&self, request: &Request) -> ::laravel::Result<Context> {
+    pub async fn context(&self, request: &mut Request) -> ::laravel::Result<Context> {
         // Learn the tables (timestamps, soft deletes) once, before any mutation opens a transaction.
         if !self.prepared.load(std::sync::atomic::Ordering::Acquire) {
             self.source
@@ -215,7 +215,7 @@ fn respond(server: &LighthouseServer, body: Value, query: Option<(&str, Option<&
 /// When the body cannot be read or the user cannot be loaded. GraphQL errors are part of a `200` response, as in
 /// Lighthouse.
 pub async fn graphql(server: Inject<LighthouseServer>, mut request: Request) -> ::laravel::Result<Response> {
-    let mut context = server.context(&request).await?;
+    let mut context = server.context(&mut request).await?;
 
     if *request.method() == Method::GET {
         let query = request.uri().query().unwrap_or_default();

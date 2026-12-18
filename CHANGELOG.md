@@ -4,6 +4,14 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project follows
 [Semantic Versioning](https://semver.org/) (0.x releases may change the API between minor versions).
 
+## [0.5.0] - 2026-12-18
+
+### Changed
+
+- Requires Laravel Rust 0.4 (`laravel-rust = "0.4"`). Laravel Rust 0.4 passes `&mut Request` to
+  `RequestGuard::user`, so `LighthouseServer::context` now takes `&mut Request`. Applications on Laravel Rust 0.3
+  stay on laravel-lighthouse 0.4.
+
 ## [0.4.0] - 2026-12-18
 
 ### Added

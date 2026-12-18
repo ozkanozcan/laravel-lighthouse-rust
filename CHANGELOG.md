@@ -6,11 +6,12 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
-### Fixed
+### Changed
 
-- `@whereHasConditions` without `relation:` infers `company` from `hasCompany`, following PHP Lighthouse's
-  first case-sensitive `has` occurrence and lowercase-first naming rule. Explicit overrides are unchanged;
-  schemas relying on literal argument names must set `relation:` explicitly.
+- Breaking: `@whereHasConditions` without `relation:` now infers the relation from the argument name the way PHP
+  Lighthouse does: `hasCompany` selects `company` (the text after the first case-sensitive `has`, with its first
+  character lowercased). Before, the argument name was used as it is. A schema that relied on that must set
+  `relation:` explicitly, for example `relation: "hasCompany"`. An explicit `relation:` is unchanged.
 
 ## [0.5.0] - 2026-12-18
 
@@ -59,9 +60,6 @@ All notable changes to this project are documented here. The format follows
 - Breaking: `ResolveInfo::parent_type` and `ResolveInfo::field_name` are no longer public fields. Read them with
   `info.parent_type()` and `info.field_name()`. `ResolveInfo` can no longer be built with a struct literal outside
   the crate, so middleware cannot redirect resolution to another field.
-- The Laravel integration now requires Laravel Rust 0.4. Applications using Laravel Rust 0.3 should
-  stay on laravel-lighthouse 0.3.x. Direct callers of `LighthouseServer::context` must pass
-  `&mut Request` so request guards can store credentials in the request extensions.
 
 ### Fixed
 

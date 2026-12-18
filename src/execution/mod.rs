@@ -151,30 +151,41 @@ impl GraphQL {
     ///
     /// [`SchemaError`] when the schema cannot be read, does not parse, uses an unknown directive or references
     /// something that is not registered (a resolver, scope, gate or search).
-    pub fn build(lighthouse: Lighthouse) -> Result<Self, SchemaError> {
+    pub fn build(mut lighthouse: Lighthouse) -> Result<Self, SchemaError> {
         let sdl = match &lighthouse.source {
             Some(SchemaSource::Path(path)) => load_schema_file(path)?,
             Some(SchemaSource::Sdl(sdl)) => sdl.clone(),
             None => return Err(SchemaError::definition("No schema was configured.")),
         };
 
-        let mut document = Document::parse(&sdl)?;
+        let mut document = if lighthouse.directives.is_empty() {
+            Document::parse(&sdl)?
+        } else {
+            Document::parse_for_extensions(&sdl)?
+        };
+        crate::schema::extensions::prepare(&mut document, &mut lighthouse)?;
         if lighthouse.ast_hooks.is_empty() {
-            directives::validate(&document)?;
+            directives::validate_admission(&document)?;
             check_type_hooks(&document, &lighthouse)?;
-            manipulate::manipulate(&mut document, &lighthouse.settings)?;
         } else {
             directives::validate_reserved_source(&document)?;
-            let generated = manipulate::transform(&mut document, &lighthouse.settings)?;
-            for hook in &lighthouse.ast_hooks {
-                hook(crate::lifecycle::ManipulateAST {
-                    document: &mut document,
-                })?;
-            }
-            manipulate::check_references(&document)?;
-            directives::validate_manipulated(&document, &generated)?;
-            check_type_hooks(&document, &lighthouse)?;
         }
+        let generated = manipulate::transform(&mut document, &lighthouse.settings)?;
+        for hook in &lighthouse.ast_hooks {
+            hook(crate::lifecycle::ManipulateAST {
+                document: &mut document,
+            })?;
+            // Hooks may replace the entire document; registration identity belongs to the configured registry.
+            document.registered_directives = lighthouse.directive_map.keys().cloned().collect();
+        }
+        manipulate::check_references(&document)?;
+        if !lighthouse.ast_hooks.is_empty() {
+            directives::validate_manipulated(&document, &generated)?;
+        }
+        crate::schema::extensions::validate(&document, &lighthouse)?;
+        directives::validate_constants(&document)?;
+        directives::validate_discarded_constants(&document, &generated.discarded_fields)?;
+        check_type_hooks(&document, &lighthouse)?;
 
         if document.types.contains_key("Subscription") {
             return Err(SchemaError::definition(

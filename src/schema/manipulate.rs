@@ -43,6 +43,7 @@ pub fn manipulate(document: &mut Document, settings: &Settings) -> Result<(), Sc
 /// Private generation evidence, kept outside the mutable document exposed to AST hooks.
 pub(crate) struct GeneratedDirectives {
     relay_node: Option<FieldDef>,
+    pub(crate) discarded_fields: Vec<(String, FieldDef)>,
 }
 
 impl GeneratedDirectives {
@@ -67,13 +68,16 @@ impl GeneratedDirectives {
 
 /// Transform once, retaining actual generated definitions independently of caller-owned AST data.
 pub(crate) fn transform(document: &mut Document, settings: &Settings) -> Result<GeneratedDirectives, SchemaError> {
-    apply_visibility(document, &settings.environment)?;
+    let discarded_fields = apply_visibility(document, &settings.environment)?;
     apply_soft_deletes(document);
     let relay_node = apply_nodes(document);
     apply_pagination(document, settings)?;
     apply_order_by(document)?;
     apply_where_conditions(document)?;
-    Ok(GeneratedDirectives { relay_node })
+    Ok(GeneratedDirectives {
+        relay_node,
+        discarded_fields,
+    })
 }
 
 fn visible(field: &FieldDef, environment: &str) -> bool {
@@ -88,10 +92,12 @@ fn visible(field: &FieldDef, environment: &str) -> bool {
     shown && !hidden
 }
 
-fn apply_visibility(document: &mut Document, environment: &str) -> Result<(), SchemaError> {
+fn apply_visibility(document: &mut Document, environment: &str) -> Result<Vec<(String, FieldDef)>, SchemaError> {
+    let mut discarded = Vec::new();
     for ty in document.types.values() {
         for field in ty.fields().iter().filter(|field| !visible(field, environment)) {
             super::directives::validate_discarded_field(&ty.name, field, document)?;
+            discarded.push((ty.name.clone(), field.clone()));
         }
     }
     for ty in document.types.values_mut() {
@@ -99,7 +105,7 @@ fn apply_visibility(document: &mut Document, environment: &str) -> Result<(), Sc
             fields.retain(|field| visible(field, environment));
         }
     }
-    Ok(())
+    Ok(discarded)
 }
 
 fn pagination_kind(
@@ -451,6 +457,20 @@ pub(crate) fn check_references(document: &Document) -> Result<(), SchemaError> {
         return Err(SchemaError::definition("The schema must define a Query type."));
     }
 
+    if !document.registered_directives.is_empty() {
+        for definition in document.directive_definitions.values() {
+            for arg in &definition.args {
+                if !input_ok(arg.ty.base()) {
+                    return Err(SchemaError::definition(format!(
+                        "The type [{}] of [@{}({}:)] is not defined or is not an input type.",
+                        arg.ty.base(),
+                        definition.name,
+                        arg.name
+                    )));
+                }
+            }
+        }
+    }
     for ty in document.types.values() {
         for field in ty.fields() {
             if !output_ok(field.ty.base()) {

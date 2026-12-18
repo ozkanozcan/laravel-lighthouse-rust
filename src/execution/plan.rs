@@ -242,6 +242,7 @@ pub(crate) struct FieldPlan {
     pub(crate) validator: Option<String>,
     /// Whether the field only reads an attribute of its parent, with nothing else to do.
     pub(crate) simple: bool,
+    pub(crate) middleware: Vec<crate::schema::extensions::Middleware>,
     /// `@whereAuth(relation: ...)`: only rows related to the signed-in user.
     pub(crate) where_auth: Option<String>,
 }
@@ -562,6 +563,7 @@ pub(crate) fn plan_field(
     let model_directive = field
         .directives()
         .iter()
+        .filter(|directive| !lighthouse.directive_map.contains_key(&directive.name))
         .find_map(|directive| directive.string("model").filter(|_| directive.name != "can"));
     let mut model = match model_directive {
         Some(class) => model_by_class(lighthouse, class),
@@ -580,7 +582,21 @@ pub(crate) fn plan_field(
     let mut scopes = Vec::new();
     let mut builder = None;
 
+    let mut middleware = lighthouse.field_middleware.clone();
     for directive in field.directives() {
+        if let Some(extension) = lighthouse.directive_map.get(&directive.name) {
+            let directive = std::sync::Arc::new(crate::schema::extensions::hydrate(document, directive.clone()));
+            if let Some(wrapper) = extension.bind(&directive) {
+                middleware.push(wrapper);
+            }
+            if let Some(found) = extension.bind_resolver(&directive) {
+                if resolver.is_some() {
+                    return Err(error(ty, field, "a field can have only one resolver directive."));
+                }
+                resolver = Some(Resolver::Custom(found));
+            }
+            continue;
+        }
         let found = match directive.name.as_str() {
             "all" => Some(Resolver::All),
             "find" => Some(Resolver::Find),
@@ -945,7 +961,8 @@ pub(crate) fn plan_field(
     let global_id = field.has_directive("globalId");
     let throttle = field.directive("throttle").cloned();
 
-    let simple = matches!(resolver, Resolver::Attribute(_))
+    let simple = middleware.is_empty()
+        && matches!(resolver, Resolver::Attribute(_))
         && guards.is_none()
         && cans.is_empty()
         && throttle.is_none()
@@ -976,6 +993,7 @@ pub(crate) fn plan_field(
     }
 
     Ok(FieldPlan {
+        middleware,
         where_auth,
         model_type,
         field_builders,

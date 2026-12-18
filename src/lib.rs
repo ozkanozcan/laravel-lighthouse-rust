@@ -32,6 +32,7 @@ pub use datasource::{AuthUser, Context, DataSource, Mutation, MutationOutput, Ro
 pub use error::{Error, Result, SchemaError, ValidationMessages};
 pub use execution::{GraphQL, Record};
 pub use registry::{GateCheck, Lighthouse, ModelInfo, ResolveInfo, SchemaSource, Settings};
+pub use schema::extensions::{DirectiveExtension, Next};
 
 /// Re-exported so applications can build requests without depending on `async-graphql` themselves.
 pub use async_graphql::{Request, Response, Variables};

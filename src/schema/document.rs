@@ -240,7 +240,7 @@ pub trait HasDirectives {
 }
 
 /// An argument or an input field.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct InputValueDef {
     /// The name.
     pub name: String,
@@ -452,6 +452,23 @@ impl HasDirectives for TypeDef {
 /// The names of the built-in scalars.
 pub const BUILTIN_SCALARS: [&str; 5] = ["Int", "Float", "String", "Boolean", "ID"];
 
+/// A directive's SDL contract, retained for validation and executable registration.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct DirectiveDefinition {
+    /// The directive name without `@`.
+    pub name: String,
+    /// The declaration description.
+    pub description: Option<String>,
+    /// Arguments in declaration order, including descriptions, types and defaults.
+    pub args: Vec<InputValueDef>,
+    /// Exact type-system or executable locations.
+    pub locations: Vec<async_graphql::parser::types::DirectiveLocation>,
+    /// The raw parser-reported repeatability flag, compared between definitions only. It is not public
+    /// because parser 7.2.1 reports `true` even without the keyword; repeatability is not enforced.
+    pub(crate) repeatable: bool,
+}
+
 /// A whole schema document, with `extend` definitions merged into their types.
 #[derive(Debug, Clone, Default)]
 pub struct Document {
@@ -459,20 +476,40 @@ pub struct Document {
     pub types: IndexMap<String, TypeDef>,
     /// The names of directives the schema declares itself with `directive @name`.
     pub declared_directives: Vec<String>,
+    /// Structured declarations in definition order; names do not supply executable behavior.
+    pub directive_definitions: IndexMap<String, DirectiveDefinition>,
+    pub(crate) registered_directives: std::collections::HashSet<String>,
     /// The paginated fields, keyed by parent type and field name.
     pub(crate) paginated: std::collections::HashMap<(String, String), super::manipulate::Pagination>,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum ParseMode {
+    Legacy,
+    Extensions,
+}
+
 impl Document {
-    /// Parse SDL.
+    /// Parse SDL with the existing permissive directive-declaration behavior.
     ///
     /// # Errors
     ///
     /// [`SchemaError::Syntax`] when the SDL does not parse, [`SchemaError::Definition`] for a duplicate type or an
     /// extension of an unknown type.
     pub fn parse(sdl: &str) -> Result<Self, SchemaError> {
+        Self::parse_with_mode(sdl, ParseMode::Legacy)
+    }
+
+    pub(crate) fn parse_for_extensions(sdl: &str) -> Result<Self, SchemaError> {
+        Self::parse_with_mode(sdl, ParseMode::Extensions)
+    }
+
+    fn parse_with_mode(sdl: &str, mode: ParseMode) -> Result<Self, SchemaError> {
         let parsed =
             async_graphql::parser::parse_schema(sdl).map_err(|error| SchemaError::Syntax(error.to_string()))?;
+        if mode == ParseMode::Extensions {
+            super::parser_checks::validate(&parsed)?;
+        }
         let mut document = Self::default();
         let mut extensions = Vec::new();
 
@@ -480,7 +517,28 @@ impl Document {
             match definition {
                 TypeSystemDefinition::Schema(_) => {}
                 TypeSystemDefinition::Directive(directive) => {
-                    document.declared_directives.push(directive.node.name.node.to_string());
+                    let directive = directive.node;
+                    let name = directive.name.node.to_string();
+                    if mode == ParseMode::Extensions && document.directive_definitions.contains_key(&name) {
+                        return Err(SchemaError::definition(format!(
+                            "The directive @{name} is defined more than once."
+                        )));
+                    }
+                    document.declared_directives.push(name.clone());
+                    document.directive_definitions.insert(
+                        name.clone(),
+                        DirectiveDefinition {
+                            name,
+                            description: directive.description.map(|text| text.node),
+                            args: directive
+                                .arguments
+                                .iter()
+                                .map(|arg| InputValueDef::from_parser(&arg.node))
+                                .collect(),
+                            locations: directive.locations.iter().map(|location| location.node).collect(),
+                            repeatable: directive.is_repeatable,
+                        },
+                    );
                 }
                 TypeSystemDefinition::Type(ty) => {
                     let ty = ty.node;

@@ -138,8 +138,76 @@ pub(crate) async fn run(shared: &Shared, plan: &FieldPlan, call: Call<'_>) -> Re
         }
     }
 
+    if plan.middleware.is_empty() {
+        return finish(
+            shared,
+            plan,
+            call.loader,
+            ResolvedCall {
+                context,
+                root,
+                args: &final_args,
+                parent_type: &plan.parent,
+                field_name: &plan.field.name,
+            },
+            builder,
+            nested,
+        )
+        .await;
+    }
+
+    let original_args = final_args.clone();
+    let info = ResolveInfo::new(
+        root.cloned(),
+        final_args,
+        context.clone(),
+        plan.parent.as_str(),
+        plan.field.name.as_str(),
+    );
+    let mut next = crate::schema::extensions::Next::new(move |info| {
+        Box::pin(async move {
+            if info.args != original_args {
+                return Err(Error::client("Field middleware cannot change processed arguments."));
+            }
+            // The field identity always comes from the plan, never from the forwarded info.
+            let resolved = ResolvedCall {
+                context: &info.context,
+                root: info.root.as_ref(),
+                args: &info.args,
+                parent_type: &plan.parent,
+                field_name: &plan.field.name,
+            };
+            finish(shared, plan, call.loader, resolved, builder, nested).await
+        })
+    });
+    for middleware in plan.middleware.iter().rev() {
+        next = crate::schema::extensions::Next::new(move |info| middleware(info, next));
+    }
+    next.run(info).await
+}
+
+#[derive(Clone, Copy)]
+struct ResolvedCall<'a> {
+    context: &'a Context,
+    root: Option<&'a Row>,
+    args: &'a Row,
+    parent_type: &'a str,
+    field_name: &'a str,
+}
+
+async fn finish(
+    shared: &Shared,
+    plan: &FieldPlan,
+    loader: Option<&DataLoader<BatchLoader>>,
+    call: ResolvedCall<'_>,
+    builder: BuilderArgs,
+    nested: Vec<super::nested::NestedOp>,
+) -> Result<Json> {
+    let context = call.context;
+    let root = call.root;
+    let final_args = call.args;
     let cache_key = match &plan.cache {
-        Some(cache) => Some(super::cache::key(shared, plan, cache, context, root, &final_args).await?),
+        Some(cache) => Some(super::cache::key(shared, plan, cache, context, root, final_args).await?),
         None => None,
     };
     if let Some(key) = &cache_key
@@ -152,7 +220,17 @@ pub(crate) async fn run(shared: &Shared, plan: &FieldPlan, call: Call<'_>) -> Re
         let work = async {
             let mut attributes = final_args.clone();
             let after = super::nested::apply_before(shared, context, &plan.model_type, nested, &mut attributes).await?;
-            let result = resolve(shared, plan, context, call.loader, root, &attributes, &builder).await?;
+            let result = resolve(
+                shared,
+                plan,
+                loader,
+                ResolvedCall {
+                    args: &attributes,
+                    ..call
+                },
+                &builder,
+            )
+            .await?;
             match &result {
                 Json::Array(rows) if !after.is_empty() => {
                     for row in rows {
@@ -165,11 +243,11 @@ pub(crate) async fn run(shared: &Shared, plan: &FieldPlan, call: Call<'_>) -> Re
         };
         context.source().transaction(Box::pin(work)).await?
     } else {
-        resolve(shared, plan, context, call.loader, root, &final_args, &builder).await?
+        resolve(shared, plan, loader, call, &builder).await?
     };
 
     for can in plan.cans.iter().filter(|can| can.bool("resolved").unwrap_or(false)) {
-        let outcome = authorize(shared, plan, can, context, &final_args, root, &builder, Some(&result)).await;
+        let outcome = authorize(shared, plan, can, context, final_args, root, &builder, Some(&result)).await;
         if let Some(value) = can_outcome(can, outcome)? {
             return Ok(value);
         }
@@ -191,7 +269,7 @@ pub(crate) async fn run(shared: &Shared, plan: &FieldPlan, call: Call<'_>) -> Re
     }
 
     for directive in &plan.clear_caches {
-        super::cache::clear(shared, directive, context, &final_args, &result).await?;
+        super::cache::clear(shared, directive, context, final_args, &result).await?;
     }
 
     for event in &plan.events {
@@ -370,12 +448,13 @@ fn single(rows: Vec<Row>) -> Json {
 async fn resolve(
     shared: &Shared,
     plan: &FieldPlan,
-    context: &Context,
     loader: Option<&DataLoader<BatchLoader>>,
-    root: Option<&Row>,
-    final_args: &Row,
+    call: ResolvedCall<'_>,
     builder: &BuilderArgs,
 ) -> Result<Json> {
+    let context = call.context;
+    let root = call.root;
+    let final_args = call.args;
     let source = context.source();
     let model = &plan.model;
 
@@ -395,13 +474,13 @@ async fn resolve(
             method(root.unwrap_or(&empty), final_args)
         }
         Resolver::Custom(resolver) => {
-            resolver(ResolveInfo {
-                root: root.cloned(),
-                args: final_args.clone(),
-                context: context.clone(),
-                parent_type: plan.parent.clone(),
-                field_name: plan.field.name.clone(),
-            })
+            resolver(ResolveInfo::new(
+                root.cloned(),
+                final_args.clone(),
+                context.clone(),
+                call.parent_type,
+                call.field_name,
+            ))
             .await
         }
         Resolver::Auth => Ok(context
@@ -1229,14 +1308,7 @@ async fn node(shared: &Shared, context: &Context, final_args: &Row) -> Result<Js
             .ok_or_else(|| Error::internal(format!("no node resolver [{resolver_name}]")))?;
         let mut args = Row::new();
         args.insert("id".to_owned(), key_value);
-        resolver(ResolveInfo {
-            root: None,
-            args,
-            context: context.clone(),
-            parent_type: "Query".to_owned(),
-            field_name: "node".to_owned(),
-        })
-        .await?
+        resolver(ResolveInfo::new(None, args, context.clone(), "Query", "node")).await?
     } else {
         let model = match ty.directive("node").and_then(|directive| directive.string("model")) {
             Some(class) => super::plan::model_by_class(&shared.lighthouse, class),

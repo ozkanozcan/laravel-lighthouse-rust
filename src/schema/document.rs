@@ -454,6 +454,7 @@ pub const BUILTIN_SCALARS: [&str; 5] = ["Int", "Float", "String", "Boolean", "ID
 
 /// A directive's SDL contract, retained for validation and executable registration.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct DirectiveDefinition {
     /// The directive name without `@`.
     pub name: String,
@@ -463,9 +464,9 @@ pub struct DirectiveDefinition {
     pub args: Vec<InputValueDef>,
     /// Exact type-system or executable locations.
     pub locations: Vec<async_graphql::parser::types::DirectiveLocation>,
-    /// The parser-reported repeatability flag; not authoritative in parser 7.2.1.
-    /// Repeatability is not enforced until the upstream parser preserves the keyword correctly.
-    pub repeatable: bool,
+    /// The raw parser-reported repeatability flag, compared between definitions only. It is not public
+    /// because parser 7.2.1 reports `true` even without the keyword; repeatability is not enforced.
+    pub(crate) repeatable: bool,
 }
 
 /// A whole schema document, with `extend` definitions merged into their types.

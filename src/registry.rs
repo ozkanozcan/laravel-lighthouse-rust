@@ -56,7 +56,21 @@ impl Default for Settings {
     }
 }
 
-/// What a `@field` resolver receives.
+/// What a `@field` resolver, a resolver directive or a field middleware receives.
+///
+/// The field identity is read-only, so middleware cannot redirect resolution to another field:
+///
+/// ```compile_fail,E0616
+/// fn forge(mut info: laravel_lighthouse::ResolveInfo) {
+///     info.field_name = "other".into();
+/// }
+/// ```
+///
+/// ```compile_fail,E0616
+/// fn forge(mut info: laravel_lighthouse::ResolveInfo) {
+///     info.parent_type = "Other".into();
+/// }
+/// ```
 #[derive(Debug, Clone)]
 pub struct ResolveInfo {
     /// The parent record, `None` on root fields.
@@ -65,10 +79,38 @@ pub struct ResolveInfo {
     pub args: Row,
     /// The request context.
     pub context: Context,
+    parent_type: String,
+    field_name: String,
+}
+
+impl ResolveInfo {
+    pub(crate) fn new(
+        root: Option<Row>,
+        args: Row,
+        context: Context,
+        parent_type: impl Into<String>,
+        field_name: impl Into<String>,
+    ) -> Self {
+        Self {
+            root,
+            args,
+            context,
+            parent_type: parent_type.into(),
+            field_name: field_name.into(),
+        }
+    }
+
     /// The parent type name.
-    pub parent_type: String,
+    #[must_use]
+    pub fn parent_type(&self) -> &str {
+        &self.parent_type
+    }
+
     /// The field name.
-    pub field_name: String,
+    #[must_use]
+    pub fn field_name(&self) -> &str {
+        &self.field_name
+    }
 }
 
 /// What a gate or policy receives from `@can`.

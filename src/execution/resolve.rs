@@ -157,19 +157,27 @@ pub(crate) async fn run(shared: &Shared, plan: &FieldPlan, call: Call<'_>) -> Re
     }
 
     let original_args = final_args.clone();
-    let info = ResolveInfo {
-        root: root.cloned(),
-        args: final_args,
-        context: context.clone(),
-        parent_type: plan.parent.clone(),
-        field_name: plan.field.name.clone(),
-    };
+    let info = ResolveInfo::new(
+        root.cloned(),
+        final_args,
+        context.clone(),
+        plan.parent.as_str(),
+        plan.field.name.as_str(),
+    );
     let mut next = crate::schema::extensions::Next::new(move |info| {
         Box::pin(async move {
             if info.args != original_args {
                 return Err(Error::client("Field middleware cannot change processed arguments."));
             }
-            finish(shared, plan, call.loader, ResolvedCall::from(&info), builder, nested).await
+            // The field identity always comes from the plan, never from the forwarded info.
+            let resolved = ResolvedCall {
+                context: &info.context,
+                root: info.root.as_ref(),
+                args: &info.args,
+                parent_type: &plan.parent,
+                field_name: &plan.field.name,
+            };
+            finish(shared, plan, call.loader, resolved, builder, nested).await
         })
     });
     for middleware in plan.middleware.iter().rev() {
@@ -185,18 +193,6 @@ struct ResolvedCall<'a> {
     args: &'a Row,
     parent_type: &'a str,
     field_name: &'a str,
-}
-
-impl<'a> From<&'a ResolveInfo> for ResolvedCall<'a> {
-    fn from(info: &'a ResolveInfo) -> Self {
-        Self {
-            context: &info.context,
-            root: info.root.as_ref(),
-            args: &info.args,
-            parent_type: &info.parent_type,
-            field_name: &info.field_name,
-        }
-    }
 }
 
 async fn finish(
@@ -478,13 +474,13 @@ async fn resolve(
             method(root.unwrap_or(&empty), final_args)
         }
         Resolver::Custom(resolver) => {
-            resolver(ResolveInfo {
-                root: root.cloned(),
-                args: final_args.clone(),
-                context: context.clone(),
-                parent_type: call.parent_type.to_owned(),
-                field_name: call.field_name.to_owned(),
-            })
+            resolver(ResolveInfo::new(
+                root.cloned(),
+                final_args.clone(),
+                context.clone(),
+                call.parent_type,
+                call.field_name,
+            ))
             .await
         }
         Resolver::Auth => Ok(context
@@ -1312,14 +1308,7 @@ async fn node(shared: &Shared, context: &Context, final_args: &Row) -> Result<Js
             .ok_or_else(|| Error::internal(format!("no node resolver [{resolver_name}]")))?;
         let mut args = Row::new();
         args.insert("id".to_owned(), key_value);
-        resolver(ResolveInfo {
-            root: None,
-            args,
-            context: context.clone(),
-            parent_type: "Query".to_owned(),
-            field_name: "node".to_owned(),
-        })
-        .await?
+        resolver(ResolveInfo::new(None, args, context.clone(), "Query", "node")).await?
     } else {
         let model = match ty.directive("node").and_then(|directive| directive.string("model")) {
             Some(class) => super::plan::model_by_class(&shared.lighthouse, class),

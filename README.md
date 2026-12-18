@@ -239,18 +239,27 @@ use laravel_lighthouse::{DirectiveExtension, GraphQL, Lighthouse};
 use serde_json::json;
 
 let graphql = GraphQL::build(Lighthouse::new()
-    .schema_sdl("type Query { answer: Int @answer @trace }")
+    .schema_sdl("type Query { answer: Int @answer(value: 42) @trace }")
     .directive(DirectiveExtension::resolver(
-        "directive @answer on FIELD_DEFINITION",
-        |_, _| async { Ok(json!(42)) },
+        "directive @answer(value: Int! = 0) on FIELD_DEFINITION",
+        |directive, _| async move { Ok(json!(directive.args["value"])) },
     ))
     .directive(DirectiveExtension::middleware(
         "directive @trace on FIELD_DEFINITION",
-        |_, info, next| Box::pin(async move { next.run(info).await }),
+        |_, info, next| Box::pin(async move {
+            let field = format!("{}.{}", info.parent_type(), info.field_name());
+            let result = next.run(info).await;
+            println!("resolved {field}");
+            result
+        }),
     ))
     .field_middleware(|info, next| Box::pin(async move { next.run(info).await })))?;
 # Ok::<(), laravel_lighthouse::SchemaError>(())
 ```
+
+Directive callbacks receive the annotation as an `Arc<Directive>`, with declared defaults filled in. It is
+built once per field when the schema is built and shared by every call, so a callback can move it into its
+future without copying the arguments.
 
 Global wrappers enter in registration order, then field wrappers in SDL order; results unwind in reverse.
 Native guards, throttling, input coercion/validation/transforms and pre-resolution authorization run first.
@@ -259,11 +268,13 @@ transactions, resolved authorization, result transforms and events. It can be co
 to short-circuit. Arguments are processed inputs: spread/rename/drop and nested-operation extraction have already
 run. Keep `info.args` unchanged. Changed terminal arguments return
 `Field middleware cannot change processed arguments.` before native cache/resolver/query/transaction effects.
+The field identity is read-only: `info.parent_type()` and `info.field_name()` are accessors, and resolution
+always continues with the planned field, even when a callback forwards a `ResolveInfo` taken from another field.
 Trusted callbacks may forward a different root or context and own any additional checks; they are not a security
 sandbox. No synchronous lock is held by this chain across a callback.
 
 `DirectiveExtension::metadata` explicitly admits declarative-only annotations at retained type-system locations.
-Definitions must agree in descriptions, argument order/types/defaults, locations and parser-reported metadata.
+Definitions must agree in descriptions, argument order/types/defaults and locations.
 Registration names must be unique, even with identical SDL. One matching source declaration plus one registration
 is valid; conflicting definitions fail. With directive registrations,
 invalid or unknown annotations, duplicate arguments/declarations, invalid defaults, wrong locations and unregistered
@@ -280,8 +291,9 @@ locations validate after AST hooks, including generated inputs and builtin-hidde
 but cannot remove registered definitions or erase registered-name authority. Private Relay markers still require
 unchanged builtin-generation provenance.
 `GraphQL::document()` retains server annotations; exported client SDL intentionally omits them.
-Repeatability is not enforced: released async-graphql-parser 7.2.1 reports `is_repeatable = true` even without the keyword.
-`DirectiveDefinition::repeatable` retains that raw flag, not a corrected contract. No second lexer is used; see the
+`DirectiveDefinition` is `#[non_exhaustive]`: read and edit its fields in AST hooks, but do not construct it.
+Repeatability is not enforced and not exposed: released async-graphql-parser 7.2.1 reports `is_repeatable = true`
+even without the keyword. No second lexer is used; see the
 [standalone upstream contract reproducer](tests/upstream/README.md). Repeated annotations retain their SDL order.
 Fields with no planned middleware use the native borrowed-input path without constructing a middleware `ResolveInfo`
 or boxing a `Next`; custom resolver callbacks still receive their usual owned `ResolveInfo`.
@@ -290,9 +302,9 @@ Callbacks run only when their futures are polled and are awaited in the operatio
 drops owned work rather than running an asynchronous finalizer. A later callback error or cancellation does not
 roll back completed input-stage, native transaction or callback/external effects. Argument rejection prevents
 only downstream continuation effects, not effects already performed. Retry/idempotency and recovery belong to the host.
-Directives compose with the lifecycle-hook API already accepted in main; this directive delta adds no
-scalar codec, document cache, subscription or transport. Existing `@cache`
-is field-result caching, not query-document/validation caching. See [tests/PORTS.md](tests/PORTS.md) for focused
+Directives compose with the lifecycle hooks (`Lighthouse::lifecycle`). This API does not add a scalar codec,
+document cache, subscription or transport. Existing `@cache` is field-result caching, not query-document or
+validation caching. See [tests/PORTS.md](tests/PORTS.md) for focused
 PHP-to-Rust test mapping.
 
 ## Testing

@@ -97,7 +97,6 @@ fn test_convert_directive_from_node_to_executable() {
     let definition = &document.directive_definitions["foo"];
     assert_eq!(definition.name, "foo");
     assert_eq!(definition.description.as_deref(), Some("foo description"));
-    assert!(definition.repeatable);
     assert_eq!(
         definition.locations,
         [async_graphql::parser::types::DirectiveLocation::Object]
@@ -232,7 +231,7 @@ async fn test_create_single_directive() {
                 "directive @answer on FIELD_DEFINITION",
                 |directive, info| async move {
                     assert_eq!(directive.name, "answer");
-                    assert_eq!((info.parent_type.as_str(), info.field_name.as_str()), ("Query", "foo"));
+                    assert_eq!((info.parent_type(), info.field_name()), ("Query", "foo"));
                     Ok(json!(42))
                 },
             )),
@@ -244,19 +243,11 @@ async fn test_create_single_directive() {
     );
 }
 
-// Additional parser contract: retain occurrences and the upstream-reported metadata.
+// Additional parser contract: retain repeated occurrences.
 #[test]
-fn preserves_directive_occurrences_and_parser_metadata() {
+fn preserves_directive_occurrences() {
     let document =
         Document::parse("directive @wrap on FIELD_DEFINITION type Query { foo: String @wrap @wrap }").unwrap();
-    let parsed = async_graphql::parser::parse_schema("directive @wrap on FIELD_DEFINITION").unwrap();
-    let async_graphql::parser::types::TypeSystemDefinition::Directive(definition) = &parsed.definitions[0] else {
-        panic!("fixture must contain a directive definition");
-    };
-    assert_eq!(
-        document.directive_definitions["wrap"].repeatable,
-        definition.node.is_repeatable
-    );
     assert_eq!(document.types["Query"].fields()[0].directives.len(), 2);
 }
 
@@ -664,7 +655,8 @@ fn rejects_unsupported_and_executable_location_metadata() {
     }
 }
 
-// Additional Rust contract: Next forwards trusted identity/root/context with unchanged arguments.
+// Additional Rust contract: Next forwards trusted root/context with unchanged arguments and the
+// read-only field identity.
 #[tokio::test]
 async fn next_forwards_modified_resolve_info() {
     let graphql = GraphQL::build(
@@ -672,9 +664,6 @@ async fn next_forwards_modified_resolve_info() {
             .schema_sdl(r#"type Query { foo(text: String!): [String!] @field(resolver: "Foo") }"#)
             .field_middleware(|mut info, next| {
                 Box::pin(async move {
-                    info.parent_type = "MiddlewareParent".into();
-                    info.field_name = "renamed".into();
-
                     info.root = Some(json!({"value": "changed"}).as_object().unwrap().clone());
                     info.context = info.context.with_ip("127.0.0.2");
                     next.run(info).await
@@ -682,8 +671,8 @@ async fn next_forwards_modified_resolve_info() {
             })
             .resolver("Foo", |info| async move {
                 Ok(json!([
-                    info.parent_type,
-                    info.field_name,
+                    info.parent_type(),
+                    info.field_name(),
                     info.args["text"],
                     info.root.unwrap()["value"],
                     info.context.ip()
@@ -693,7 +682,27 @@ async fn next_forwards_modified_resolve_info() {
     .unwrap();
     assert_eq!(
         graphql.execute_json(r#"{ foo(text: "original") }"#, context()).await,
-        json!({"data": {"foo": ["MiddlewareParent", "renamed", "original", "changed", "127.0.0.2"]}})
+        json!({"data": {"foo": ["Query", "foo", "original", "changed", "127.0.0.2"]}})
+    );
+}
+
+// Additional Rust contract: forwarding another field's ResolveInfo does not redirect resolution.
+#[tokio::test]
+async fn forwarded_info_from_another_field_keeps_the_planned_identity() {
+    let stashed = Arc::new(std::sync::Mutex::new(None::<laravel_lighthouse::ResolveInfo>));
+    let graphql = GraphQL::build(
+        Lighthouse::new()
+            .schema_sdl(r#"type Query { a: String @field(resolver: "Echo") b: String @field(resolver: "Echo") }"#)
+            .resolver("Echo", |info| async move { Ok(json!(info.field_name())) })
+            .field_middleware(move |info, next| {
+                let forwarded = stashed.lock().unwrap().get_or_insert(info).clone();
+                next.run(forwarded)
+            }),
+    )
+    .unwrap();
+    assert_eq!(
+        graphql.execute_json("{ a b }", context()).await,
+        json!({"data": {"a": "a", "b": "b"}})
     );
 }
 
@@ -783,7 +792,7 @@ async fn test_hydrates_global_field_middleware() {
             .field_middleware(|info, _next| {
                 Box::pin(async move {
                     Ok(json!(
-                        info.parent_type == "Query" && info.field_name == "foo" && info.args.is_empty()
+                        info.parent_type() == "Query" && info.field_name() == "foo" && info.args.is_empty()
                     ))
                 })
             }),
@@ -960,7 +969,7 @@ async fn middleware_wraps_builtins_attributes_and_cache_hits() {
             })
             .field_middleware(|info, next| {
                 Box::pin(async move {
-                    let name = info.field_name.clone();
+                    let name = info.field_name().to_owned();
                     let mut result = next.run(info).await?;
                     match name.as_str() {
                         "foo" => result = json!(result.as_i64().unwrap() + 1),
@@ -1009,7 +1018,10 @@ async fn native_guard_precedes_global_and_custom_middleware() {
 #[test]
 fn repeatability_supports_leading_location_separator() {
     let doc = Document::parse("directive @wrap repeatable on | FIELD_DEFINITION").unwrap();
-    assert!(doc.directive_definitions["wrap"].repeatable);
+    assert_eq!(
+        doc.directive_definitions["wrap"].locations,
+        [async_graphql::parser::types::DirectiveLocation::FieldDefinition]
+    );
 }
 
 // Additional Rust contract: custom metadata names do not inherit unrelated builtin argument behavior.

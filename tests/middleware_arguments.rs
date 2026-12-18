@@ -85,7 +85,7 @@ fn configured(source: Arc<RecordingSource>, change: bool) -> Lighthouse {
             Ok(info.args["name"].clone())
         })
         .field_middleware(move |mut info, next| {
-            if info.field_name != "sibling" && change {
+            if info.field_name() != "sibling" && change {
                 info.args.insert("name".into(), json!("sensitive-changed-value"));
             }
             next.run(info)

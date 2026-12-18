@@ -585,11 +585,11 @@ pub(crate) fn plan_field(
     let mut middleware = lighthouse.field_middleware.clone();
     for directive in field.directives() {
         if let Some(extension) = lighthouse.directive_map.get(&directive.name) {
-            let directive = crate::schema::extensions::hydrate(document, directive.clone());
-            if let Some(wrapper) = extension.bind(directive.clone()) {
+            let directive = std::sync::Arc::new(crate::schema::extensions::hydrate(document, directive.clone()));
+            if let Some(wrapper) = extension.bind(&directive) {
                 middleware.push(wrapper);
             }
-            if let Some(found) = extension.bind_resolver(directive.clone()) {
+            if let Some(found) = extension.bind_resolver(&directive) {
                 if resolver.is_some() {
                     return Err(error(ty, field, "a field can have only one resolver directive."));
                 }

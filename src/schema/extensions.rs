@@ -74,13 +74,16 @@ pub struct DirectiveExtension {
 }
 
 pub(crate) type DirectiveMiddleware =
-    Arc<dyn for<'a> Fn(Directive, ResolveInfo, Next<'a>) -> BoxFuture<'a, Result<Json>> + Send + Sync>;
+    Arc<dyn for<'a> Fn(Arc<Directive>, ResolveInfo, Next<'a>) -> BoxFuture<'a, Result<Json>> + Send + Sync>;
+
+pub(crate) type DirectiveResolver =
+    Arc<dyn Fn(Arc<Directive>, ResolveInfo) -> BoxFuture<'static, Result<Json>> + Send + Sync>;
 
 #[derive(Clone)]
 pub(crate) enum Behavior {
     Metadata,
     Middleware(DirectiveMiddleware),
-    Resolver(Arc<dyn Fn(Directive, ResolveInfo) -> BoxFuture<'static, Result<Json>> + Send + Sync>),
+    Resolver(DirectiveResolver),
 }
 
 impl DirectiveExtension {
@@ -101,9 +104,12 @@ impl DirectiveExtension {
     }
 
     /// Wrap annotated fields after native input processing and pre-authorization.
+    ///
+    /// The callback receives the annotation with defaults applied. It is shared across invocations:
+    /// keep the `Arc` inside the returned future, or clone single arguments out of it.
     pub fn middleware<F>(definition: impl Into<String>, middleware: F) -> Self
     where
-        F: for<'a> Fn(Directive, ResolveInfo, Next<'a>) -> BoxFuture<'a, Result<Json>> + Send + Sync + 'static,
+        F: for<'a> Fn(Arc<Directive>, ResolveInfo, Next<'a>) -> BoxFuture<'a, Result<Json>> + Send + Sync + 'static,
     {
         Self {
             definition: definition.into(),
@@ -112,19 +118,24 @@ impl DirectiveExtension {
         }
     }
 
-    pub(crate) fn bind(&self, directive: Directive) -> Option<Middleware> {
+    pub(crate) fn bind(&self, directive: &Arc<Directive>) -> Option<Middleware> {
         match &self.behavior {
             Behavior::Middleware(middleware) => {
                 let middleware = Arc::clone(middleware);
-                Some(Arc::new(move |info, next| middleware(directive.clone(), info, next)))
+                let directive = Arc::clone(directive);
+                Some(Arc::new(move |info, next| {
+                    middleware(Arc::clone(&directive), info, next)
+                }))
             }
             Behavior::Resolver(_) | Behavior::Metadata => None,
         }
     }
     /// Resolve annotated fields. A field may have only one resolver directive.
+    ///
+    /// The callback receives the annotation with defaults applied, shared across invocations.
     pub fn resolver<F, Fut>(definition: impl Into<String>, resolver: F) -> Self
     where
-        F: Fn(Directive, ResolveInfo) -> Fut + Send + Sync + 'static,
+        F: Fn(Arc<Directive>, ResolveInfo) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Result<Json>> + Send + 'static,
     {
         Self {
@@ -134,11 +145,12 @@ impl DirectiveExtension {
         }
     }
 
-    pub(crate) fn bind_resolver(&self, directive: Directive) -> Option<ResolverFn> {
+    pub(crate) fn bind_resolver(&self, directive: &Arc<Directive>) -> Option<ResolverFn> {
         match &self.behavior {
             Behavior::Resolver(resolver) => {
                 let resolver = Arc::clone(resolver);
-                Some(Arc::new(move |info| resolver(directive.clone(), info)))
+                let directive = Arc::clone(directive);
+                Some(Arc::new(move |info| resolver(Arc::clone(&directive), info)))
             }
             Behavior::Middleware(_) | Behavior::Metadata => None,
         }

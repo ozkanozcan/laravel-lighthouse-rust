@@ -231,8 +231,9 @@ rest of your application. Failures look like Lighthouse's:
 
 ## Executable directives and field middleware
 
-Register callbacks alongside an SDL directive definition; a declaration alone does not make an annotation executable.
-These APIs work both in the framework-independent core and through `LighthouseServiceProvider::new(lighthouse)`.
+Register a directive with its SDL definition and a callback. A `directive @name` declaration in the schema alone
+does not make an annotation executable. The APIs work in the framework-independent core and through
+`LighthouseServiceProvider::new(lighthouse)`.
 
 ```rust
 use laravel_lighthouse::{DirectiveExtension, GraphQL, Lighthouse};
@@ -257,55 +258,55 @@ let graphql = GraphQL::build(Lighthouse::new()
 # Ok::<(), laravel_lighthouse::SchemaError>(())
 ```
 
-Directive callbacks receive the annotation as an `Arc<Directive>`, with declared defaults filled in. It is
-built once per field when the schema is built and shared by every call, so a callback can move it into its
-future without copying the arguments.
+There are three kinds of registration:
 
-Global wrappers enter in registration order, then field wrappers in SDL order; results unwind in reverse.
-Native guards, throttling, input coercion/validation/transforms and pre-resolution authorization run first.
-The continuation includes builtin resolution, attribute reads, field-result cache lookup, native mutation
-transactions, resolved authorization, result transforms and events. It can be consumed at most once, or dropped
-to short-circuit. Arguments are processed inputs: spread/rename/drop and nested-operation extraction have already
-run. Keep `info.args` unchanged. Changed terminal arguments return
-`Field middleware cannot change processed arguments.` before native cache/resolver/query/transaction effects.
-The field identity is read-only: `info.parent_type()` and `info.field_name()` are accessors, and resolution
-always continues with the planned field, even when a callback forwards a `ResolveInfo` taken from another field.
-Trusted callbacks may forward a different root or context and own any additional checks; they are not a security
-sandbox. No synchronous lock is held by this chain across a callback.
+- `DirectiveExtension::resolver` resolves the field. Only `@field` can replace a built-in directive, with
+  `.override_builtin()`.
+- `DirectiveExtension::middleware` wraps field resolution. `Lighthouse::field_middleware` wraps every field.
+- `DirectiveExtension::metadata` accepts a purely declarative annotation, for example for a tool that reads
+  `GraphQL::document()`. Client SDL does not include server annotations.
 
-`DirectiveExtension::metadata` explicitly admits declarative-only annotations at retained type-system locations.
-Definitions must agree in descriptions, argument order/types/defaults and locations.
-Registration names must be unique, even with identical SDL. One matching source declaration plus one registration
-is valid; conflicting definitions fail. With directive registrations,
-invalid or unknown annotations, duplicate arguments/declarations, invalid defaults, wrong locations and unregistered
-executable annotations fail schema construction. Executable callbacks support only object `FIELD_DEFINITION` locations: resolver and middleware
-annotations on interface fields fail closed instead of silently doing nothing; explicit metadata remains supported there.
-Only a resolver for `@field` can explicitly opt into `.override_builtin()`. When a `DirectiveExtension` is registered,
-strict parsing rejects duplicate declarations/arguments and unsupported schema-definition/extension annotations.
-Without a directive registration, schema construction preserves legacy declared-annotation behavior, including
-accepting `schema @link(...)`, duplicate declarations, missing directive-argument types and repeated locations.
-Global middleware alone does not enable strictness. Ordinary type references, undeclared unknown annotations
-and private generated Relay markers remain checked.
-With registrations, directive-declaration arguments follow normal argument rules. Final constants/defaults and
-locations validate after AST hooks, including generated inputs and builtin-hidden usages. Hooks may repair usages
-but cannot remove registered definitions or erase registered-name authority. Private Relay markers still require
-unchanged builtin-generation provenance.
-`GraphQL::document()` retains server annotations; exported client SDL intentionally omits them.
-`DirectiveDefinition` is `#[non_exhaustive]`: read and edit its fields in AST hooks, but do not construct it.
-Repeatability is not enforced and not exposed: released async-graphql-parser 7.2.1 reports `is_repeatable = true`
-even without the keyword. No second lexer is used; see the
-[standalone upstream contract reproducer](tests/upstream/README.md). Repeated annotations retain their SDL order.
-Fields with no planned middleware use the native borrowed-input path without constructing a middleware `ResolveInfo`
-or boxing a `Next`; custom resolver callbacks still receive their usual owned `ResolveInfo`.
+Resolver and middleware callbacks work on object `FIELD_DEFINITION` locations. On interface fields they fail
+schema construction instead of doing nothing; metadata is allowed there. Callbacks receive the annotation as an
+`Arc<Directive>` with declared defaults filled in, built once per field.
 
-Callbacks run only when their futures are polled and are awaited in the operation. Panics propagate; cancellation
-drops owned work rather than running an asynchronous finalizer. A later callback error or cancellation does not
-roll back completed input-stage, native transaction or callback/external effects. Argument rejection prevents
-only downstream continuation effects, not effects already performed. Retry/idempotency and recovery belong to the host.
-Directives compose with the lifecycle hooks (`Lighthouse::lifecycle`). This API does not add a scalar codec,
-document cache, subscription or transport. Existing `@cache` is field-result caching, not query-document or
-validation caching. See [tests/PORTS.md](tests/PORTS.md) for focused
-PHP-to-Rust test mapping.
+### Middleware order
+
+Native guards, throttling, input validation and transforms and pre-resolution `@can` checks run first. Then
+global middleware runs in registration order, followed by directive middleware in SDL order. Results come back
+in reverse. `next` holds the rest of the work: built-in resolution, the `@cache` lookup, mutation transactions,
+`@can(resolved: true)`, result transforms and events. A middleware calls `next.run(info)` once, or returns
+without calling it to short-circuit the field.
+
+`info.args` holds the processed arguments and must not change: passing changed arguments to `next` returns the
+error `Field middleware cannot change processed arguments.` `info.parent_type()` and `info.field_name()` are
+read-only, and resolution always continues with the planned field. A middleware may pass a different `root` or
+`context`. Callbacks are trusted application code; they are not a sandbox. Fields with no middleware skip this
+machinery entirely.
+
+An error or cancellation later in the chain does not roll back work already done, such as a committed mutation
+transaction or a callback's external call. Retries and idempotency are up to the application.
+
+### Schema validation
+
+Registering at least one `DirectiveExtension` turns on stricter checks for the whole schema. A build then fails on:
+
+- unknown annotations, wrong locations and executable annotations without a registration;
+- duplicate directive declarations, duplicate arguments and invalid argument defaults;
+- annotations on the `schema` definition, such as `schema @link(...)`;
+- a second registration with the same name, even with identical SDL;
+- a registration whose definition differs from the schema's own `directive @name` declaration in description,
+  arguments or locations. The order of locations does not matter.
+
+Without registrations, schemas build as they did in 0.3, and global middleware alone does not change that.
+The checks run on the final schema, after `manipulate_ast` hooks. Hooks may repair annotations but cannot remove
+a registered definition. `DirectiveDefinition` is `#[non_exhaustive]`: hooks can read and edit it but not build one.
+
+Repeated annotations keep their SDL order, but the `repeatable` keyword is not enforced, because
+`async-graphql-parser` reports every directive as repeatable
+([async-graphql#1858](https://github.com/async-graphql/async-graphql/issues/1858)).
+
+[tests/PORTS.md](tests/PORTS.md) lists the PHP Lighthouse tests these features were checked against.
 
 ## Testing
 

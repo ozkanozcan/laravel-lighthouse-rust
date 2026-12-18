@@ -122,3 +122,31 @@ fn stricter_schema_parsing_requires_a_directive_registration() {
         "main-compatible SDL must build unless a DirectiveExtension enables stricter parsing"
     );
 }
+
+#[test]
+fn matching_definitions_may_list_locations_in_any_order() {
+    let result = GraphQL::build(
+        Lighthouse::new()
+            .schema_sdl("directive @tag on ARGUMENT_DEFINITION | FIELD_DEFINITION\ntype Query { ok: Int @tag }")
+            .directive(DirectiveExtension::metadata(
+                "directive @tag on FIELD_DEFINITION | ARGUMENT_DEFINITION",
+            )),
+    );
+    assert!(result.is_ok(), "{:?}", result.err());
+}
+
+#[test]
+fn definitions_with_different_locations_still_conflict() {
+    let result = GraphQL::build(
+        Lighthouse::new()
+            .schema_sdl("directive @tag on ARGUMENT_DEFINITION | FIELD_DEFINITION\ntype Query { ok: Int @tag }")
+            .directive(DirectiveExtension::metadata(
+                "directive @tag on FIELD_DEFINITION | OBJECT",
+            )),
+    );
+    assert!(
+        matches!(&result, Err(laravel_lighthouse::SchemaError::Definition(message)) if message == "Conflicting definitions for @tag."),
+        "{:?}",
+        result.err()
+    );
+}

@@ -507,6 +507,18 @@ pub(crate) fn finalize(document: &Document, defs: &[InputValueDef], args: Row) -
     out
 }
 
+/// PHP Lighthouse's default `handler:` value for `@whereConditions` and `@whereHasConditions`.
+const PHP_DEFAULT_WHERE_HANDLER: &str = "Nuwave\\Lighthouse\\WhereConditions\\WhereConditionsHandler";
+
+/// The explicit `handler:` of a where-conditions directive, with PHP Lighthouse's default treated as
+/// no handler so ported schemas that spell out the default keep the built-in handling.
+pub(crate) fn where_handler(handler: Option<&async_graphql::Value>) -> Option<&async_graphql::Value> {
+    match handler {
+        Some(async_graphql::Value::String(name)) if name.trim_start_matches('\\') == PHP_DEFAULT_WHERE_HANDLER => None,
+        other => other,
+    }
+}
+
 #[derive(Debug)]
 pub(crate) enum WhereConditions {
     BuiltIn { value: Json, relation: Option<String> },
@@ -749,16 +761,17 @@ pub(crate) fn builder_args(
                 }
                 "whereConditions" => {
                     if !value.is_null() {
-                        out.where_conditions.push(match directive.string("handler") {
-                            Some(name) => WhereConditions::Handler {
-                                value: value.clone(),
-                                name: name.to_owned(),
-                            },
-                            None => WhereConditions::BuiltIn {
-                                value: value.clone(),
-                                relation: None,
-                            },
-                        });
+                        out.where_conditions
+                            .push(match where_handler(directive.args.get("handler")) {
+                                Some(async_graphql::Value::String(name)) => WhereConditions::Handler {
+                                    value: value.clone(),
+                                    name: name.clone(),
+                                },
+                                _ => WhereConditions::BuiltIn {
+                                    value: value.clone(),
+                                    relation: None,
+                                },
+                            });
                     }
                 }
                 "whereHasConditions" => {

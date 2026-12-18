@@ -15,7 +15,6 @@ All notable changes to this project are documented here. The format follows
 - Operation-owned lifecycle callbacks for start, extension contributions, response mutation and end through
   `Lighthouse::lifecycle`. Ordinary errors preserve primary failures and attempt every end callback;
   cancellation drops state without asynchronous finalization or rollback guarantees.
-
 - Native executable directive registrations (`DirectiveExtension::resolver` and `middleware`), explicit
   metadata-only annotations, global field middleware, and a consuming `Next` continuation. Directive callbacks
   receive the annotation as a shared `Arc<Directive>` with defaults applied.
@@ -38,7 +37,8 @@ All notable changes to this project are documented here. The format follows
 ### Changed
 
 - Breaking: `@whereConditions(handler:)` must name a registered `builder_method`; schemas with an unknown or
-  malformed handler no longer build. Previously the handler was silently ignored.
+  malformed handler no longer build. Previously the handler was silently ignored. PHP Lighthouse's default handler
+  name still selects the built-in handling.
 - Breaking: `@whereHasConditions(handler:)` is rejected at schema build instead of being silently ignored.
 - Breaking: `ResolveInfo::parent_type` and `ResolveInfo::field_name` are no longer public fields. Read them with
   `info.parent_type()` and `info.field_name()`. `ResolveInfo` can no longer be built with a struct literal outside

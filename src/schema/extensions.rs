@@ -205,7 +205,7 @@ pub(crate) fn prepare(document: &mut Document, lighthouse: &mut Lighthouse) -> s
         }
         validate_locations(&name, &definition, &extension.behavior)?;
         if let Some(existing) = document.directive_definitions.get(&name) {
-            if existing != &definition {
+            if !same_contract(existing, &definition) {
                 return Err(SchemaError::definition(format!("Conflicting definitions for @{name}.")));
             }
         } else {
@@ -284,4 +284,23 @@ pub(crate) fn validate(document: &Document, lighthouse: &Lighthouse) -> std::res
         }
     }
     Ok(())
+}
+
+// Directive locations form a set in GraphQL (duplicates are rejected separately), so their order does not
+// make two contracts differ.
+fn same_contract(left: &DirectiveDefinition, right: &DirectiveDefinition) -> bool {
+    // Exhaustive, so a new field cannot be left out of the comparison.
+    let DirectiveDefinition {
+        name,
+        description,
+        args,
+        locations,
+        repeatable,
+    } = left;
+    *name == right.name
+        && *description == right.description
+        && *args == right.args
+        && *repeatable == right.repeatable
+        && locations.len() == right.locations.len()
+        && locations.iter().all(|location| right.locations.contains(location))
 }

@@ -104,6 +104,38 @@ these native `queries.rs` tests are not upstream test ports or PHP parity claims
 - `paginate_resolver_isolates_overlapping_users_arguments_and_aliases`: two barrier-overlapped authenticated
   requests retain distinct users, arguments, response aliases and caller-supplied data/metadata; callback field identity stays `Query.users`.
 
+## Native caller-owned builder enhancement (not PHP ports)
+
+Reference: nuwave/lighthouse v6.79.0, commit **`0f93c06315d3f3fc264c2076721ef194e270b572`**,
+[`ResolveInfo::enhanceBuilder`](https://github.com/nuwave/lighthouse/blob/0f93c06315d3f3fc264c2076721ef194e270b572/src/Execution/ResolveInfo.php)
+and [`ResolveInfoTest::testApplyArgBuilderDirectives`](https://github.com/nuwave/lighthouse/blob/0f93c06315d3f3fc264c2076721ef194e270b572/tests/Unit/Execution/ResolveInfoTest.php).
+PHP source/tests were consulted, not executed or copied. These native `builder_enhancement.rs` and `builder_enhancement_logging.rs` tests cover
+restricted additive typed queries, not PHP builder replacement, directive filtering or full enhancement parity:
+
+- `custom_report_enhances_caller_builder_with_explicit_scopes` and
+  `custom_report_enhances_caller_builder_for_changed_input`: explicit scope and changed `@eq` input affect rows/counts.
+- `enhancement_rebinding_requires_fresh_canonical_provenance` and
+  `enhancement_provenance_reconciliation_preserves_no_helper_paths`: canonical registration/rebinding checks,
+  with existing non-helper alias paths retained.
+- `enhancement_scopes_deletion_and_independent_queries_preserve_caller_state`: named/global scopes,
+  soft deletes and independently enhanced count/row queries retain caller constraints, ordering and pagination.
+- `enhancement_rejects_unsupported_operations_before_scopes_or_reads` and
+  `enhancement_rejects_scope_mutation_and_unknown_columns_before_reads`: unsupported directives, unknown scopes/columns
+  and non-additive output reject without subsequent caller reads; trusted callback effects are not rolled back.
+- `enhancement_preserves_prepared_spread_rename_and_immutable_scope_arguments` and
+  `enhancement_values_preserve_null_omission_defaults_and_bound_json`: finalized scope arguments, input preparation
+  and native binding; not universal driver/column value compatibility.
+- `enhancement_preserves_native_scope_conventions_and_middleware_forwarding`: native scope payloads and middleware remain separate.
+- `enhancement_isolates_overlapping_authenticated_requests_and_aliases`: concurrent invocation/user/argument isolation.
+- `enhancement_keeps_admission_guards_and_resolver_overrides_separate`: existing admission, guards and override boundaries.
+- `builder_enhancement_logging.rs::enhancement_internal_logs_and_debug_errors_exclude_captured_values`: internal diagnostics omit captured values and column names.
+- `enhancement_debug_excludes_private_captured_arguments`: after public arguments are cleared, `ResolveInfo` and
+  clone Debug output omit privately captured values; public arguments remain visible when present.
+- `enhancement_qualifies_only_canonical_columns_on_joined_model_queries`: caller joins survive; appended columns use the canonical table.
+- `enhancement_rejects_nonspread_recursive_eq_before_scopes_or_reads` and
+  `enhancement_preserves_recursive_plain_inputs_and_shared_input_types`: recursive plain inputs remain valid,
+  while non-spread nested builder directives reject before scope callbacks or reads.
+
 ## Native handler characterization (not PHP ports)
 
 - `core.rs::where_conditions_rejects_unknown_handler_at_schema_build`,

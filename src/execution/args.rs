@@ -519,14 +519,14 @@ pub(crate) fn where_handler(handler: Option<&async_graphql::Value>) -> Option<&a
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) enum WhereConditions {
     BuiltIn { value: Json, relation: Option<String> },
     Handler { value: Json, name: String },
 }
 
 /// What the query builder directives on arguments ask for.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub(crate) struct BuilderArgs {
     pub(crate) conditions: Vec<Condition>,
     pub(crate) orders: Vec<Order>,

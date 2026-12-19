@@ -571,6 +571,27 @@ let lighthouse = Lighthouse::new()
     });
 ```
 
+### Enhancing a caller-owned query
+
+With the `laravel` feature, `ResolveInfo::enhance_builder` supports root `Query` `@field` resolvers with
+flat `@eq` arguments (also through `@spread`), explicit registered scopes, global scopes and default soft-delete exclusion.
+Register `M` with `LighthouseServiceProvider::model::<M>()` and pass a canonical `M::query()` without aliases,
+replacement/derived or relation sources, unions or prior enhancement; caller joins, filters, ordering and pagination
+remain, with appended comparisons qualified to the canonical table, but arbitrary source changes and prior enhancement
+cannot be detected.
+Explicit scopes receive finalized arguments as a JSON object; callbacks must append only flat comparisons,
+and unsupported directives, condition trees, ordering/search/paging requests or non-additive callbacks return an
+internal error rather than executing a query—this is a restricted Rust adaptation, not full PHP enhancement.
+
+```rust
+use laravel::{db::Builder, model::Model};
+use laravel_lighthouse::{ResolveInfo, Result};
+
+fn filtered<M: Model>(info: &ResolveInfo, query: Builder<M>) -> Result<Builder<M>> {
+    info.enhance_builder(query, &[])
+}
+```
+
 ## More hooks
 
 | Directive | Register with |

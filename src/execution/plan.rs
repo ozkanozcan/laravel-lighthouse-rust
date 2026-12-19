@@ -206,6 +206,8 @@ pub(crate) struct CacheSpec {
 /// Everything a field needs at run time.
 #[derive(Clone)]
 pub(crate) struct FieldPlan {
+    #[cfg(feature = "laravel")]
+    pub(crate) enhancement: bool,
     pub(crate) parent: String,
     pub(crate) field: FieldDef,
     pub(crate) resolver: Resolver,
@@ -1071,6 +1073,8 @@ pub(crate) fn plan_field(
     }
 
     Ok(FieldPlan {
+        #[cfg(feature = "laravel")]
+        enhancement: false,
         middleware,
         where_auth,
         model_type,

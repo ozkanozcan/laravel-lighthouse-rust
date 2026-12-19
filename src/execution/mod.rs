@@ -5,6 +5,8 @@ mod args;
 mod cache;
 mod conditions;
 mod eager;
+#[cfg(feature = "laravel")]
+pub(crate) mod enhancement;
 mod loader;
 mod nested;
 mod plan;
@@ -215,8 +217,17 @@ impl GraphQL {
             }
         }
 
+        #[cfg(feature = "laravel")]
+        let enhancement = {
+            for plan in &mut plans {
+                plan.enhancement = enhancement::supported(&document, &lighthouse, plan);
+            }
+            Arc::new(enhancement::State::new(&document, &lighthouse))
+        };
         let enums = Enums::from_document(&document);
         let shared = Arc::new(Shared {
+            #[cfg(feature = "laravel")]
+            enhancement,
             document,
             enums,
             lighthouse,

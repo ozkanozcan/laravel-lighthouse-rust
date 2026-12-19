@@ -82,6 +82,8 @@ pub struct ResolveInfo {
     pub context: Context,
     parent_type: String,
     field_name: String,
+    #[cfg(feature = "laravel")]
+    pub(crate) enhancement: Option<Arc<crate::execution::enhancement::Snapshot>>,
 }
 
 impl ResolveInfo {
@@ -98,6 +100,8 @@ impl ResolveInfo {
             context,
             parent_type: parent_type.into(),
             field_name: field_name.into(),
+            #[cfg(feature = "laravel")]
+            enhancement: None,
         }
     }
 
@@ -160,6 +164,18 @@ pub struct ModelInfo {
     pub key: String,
 }
 
+#[cfg(feature = "laravel")]
+#[derive(Debug, Clone)]
+pub(crate) struct ModelBinding {
+    pub(crate) type_id: std::any::TypeId,
+    pub(crate) name: String,
+    pub(crate) table: String,
+    pub(crate) key: String,
+    pub(crate) columns: Vec<String>,
+    pub(crate) deleted_at: Option<String>,
+    pub(crate) canonical: bool,
+}
+
 /// Where the schema SDL comes from.
 #[derive(Debug, Clone)]
 pub enum SchemaSource {
@@ -196,6 +212,8 @@ pub struct Lighthouse {
     pub(crate) gates: HashMap<String, GateFn>,
     pub(crate) searches: HashMap<String, SearchFn>,
     pub(crate) models: HashMap<String, ModelInfo>,
+    #[cfg(feature = "laravel")]
+    pub(crate) model_bindings: Vec<ModelBinding>,
     pub(crate) scalars: HashMap<String, ScalarFn>,
     pub(crate) morphs: HashMap<String, String>,
     pub(crate) global_scopes: HashMap<String, Vec<(String, GlobalScopeFn)>>,
@@ -390,8 +408,15 @@ impl Lighthouse {
         table: impl Into<String>,
         key: impl Into<String>,
     ) -> Self {
+        let type_name = type_name.into();
+        #[cfg(feature = "laravel")]
+        for binding in &mut self.model_bindings {
+            if binding.name == type_name {
+                binding.canonical = false;
+            }
+        }
         self.models.insert(
-            type_name.into(),
+            type_name,
             ModelInfo {
                 table: table.into(),
                 key: key.into(),

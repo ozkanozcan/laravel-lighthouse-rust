@@ -10,6 +10,8 @@ All notable changes to this project are documented here. The format follows
 
 - `@paginate(resolver:)` calls a registered resolver returning ready pagination JSON. The callback owns scoped
   data and metadata; native limits and zero-size normalization apply without automatic query enhancement.
+- Laravel-feature `ResolveInfo::enhance_builder` adds supported `@eq` filters, registered scopes and soft-delete
+  exclusion to canonical caller-owned model queries without executing or replacing them.
 
 ## [0.9.0] - 2026-12-19
 

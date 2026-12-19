@@ -145,7 +145,11 @@ impl LighthouseServiceProvider {
     /// Map the GraphQL type named like the model struct to the model's table, key and timestamp columns.
     #[must_use]
     pub fn model<M: Model>(self) -> Self {
-        self.model_as::<M>(M::META.name)
+        let mut provider = self.model_as::<M>(M::META.name);
+        if let Some(binding) = provider.lighthouse.model_bindings.last_mut() {
+            binding.canonical = true;
+        }
+        provider
     }
 
     /// Map a GraphQL type (or a `@model(class: ...)` name) to the model's table, key and timestamp columns.
@@ -167,6 +171,15 @@ impl LighthouseServiceProvider {
                     .map(|column| column.name.to_owned()),
             },
         );
+        self.lighthouse.model_bindings.push(crate::registry::ModelBinding {
+            type_id: std::any::TypeId::of::<M>(),
+            name: type_name.to_owned(),
+            table: M::META.table.to_owned(),
+            key: M::META.key.name().to_owned(),
+            columns: M::META.columns.iter().map(|column| column.name.to_owned()).collect(),
+            deleted_at: self.tables.get(M::META.table).and_then(|info| info.deleted_at.clone()),
+            canonical: false,
+        });
         self.lighthouse = self.lighthouse.clone().morph_map(type_name, M::META.morph);
         self
     }
@@ -258,6 +271,12 @@ impl LighthouseServiceProvider {
             lighthouse.source = Some(SchemaSource::Path(app.base_path.join(&section.schema_path)));
         }
 
+        for binding in &mut lighthouse.model_bindings {
+            binding.canonical &= self
+                .tables
+                .get(&binding.table)
+                .is_some_and(|info| info.deleted_at == binding.deleted_at);
+        }
         let graphql = GraphQL::build(lighthouse).map_err(to_laravel)?;
         for (table, info) in &self.tables {
             if info

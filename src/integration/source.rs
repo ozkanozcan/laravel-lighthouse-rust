@@ -286,6 +286,19 @@ fn builder(spec: &QuerySpec, tables: &Tables, with_order: bool) -> Builder {
     query
 }
 
+/// Append already-validated flat predicates without replacing caller query state.
+pub(super) fn append_filters<M>(mut query: Builder<M>, spec: &QuerySpec) -> Builder<M> {
+    let tables = Tables::new();
+    for condition in &spec.conditions {
+        let mut qualified = condition.clone();
+        if let Condition::Compare { column, .. } = &mut qualified {
+            *column = format!("{}.{}", spec.table, column);
+        }
+        query = query.filter(to_condition(&qualified, &tables));
+    }
+    query
+}
+
 /// The tables a query and its `has` conditions touch.
 fn tables_of(spec: &QuerySpec, out: &mut Vec<String>) {
     fn walk(condition: &Condition, out: &mut Vec<String>) {

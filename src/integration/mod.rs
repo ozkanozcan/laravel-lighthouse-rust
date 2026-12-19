@@ -5,6 +5,7 @@
 
 mod command;
 mod config;
+mod enhancement;
 mod provider;
 mod server;
 mod source;

@@ -11,8 +11,9 @@ use serde_json::Value as Json;
 
 use crate::datasource::{AuthUser, Context, Row};
 use crate::error::Result;
-use crate::query::QuerySpec;
+use crate::query::{Condition, QuerySpec};
 use crate::schema::extensions::{DirectiveExtension, Middleware, Next};
+use crate::schema::operators::WhereOperatorFn;
 
 /// Engine settings. The `laravel` feature fills them from the `lighthouse` config section.
 #[derive(Debug, Clone, PartialEq)]
@@ -147,6 +148,7 @@ pub(crate) type GlobalScopeFn = Arc<dyn Fn(&mut QuerySpec) + Send + Sync>;
 pub(crate) type TypeResolverFn = Arc<dyn Fn(&Row) -> Option<String> + Send + Sync>;
 pub(crate) type EventFn = Arc<dyn Fn(Json, Context) -> BoxFuture<'static, Result<()>> + Send + Sync>;
 pub(crate) type BuilderMethodFn = Arc<dyn Fn(&mut QuerySpec, &Json) + Send + Sync>;
+
 pub(crate) type ValidatorFn = Arc<dyn Fn(&Row) -> Vec<(String, Vec<String>)> + Send + Sync>;
 pub(crate) type ComplexityFn = Arc<dyn Fn(usize, &Row) -> usize + Send + Sync>;
 
@@ -201,6 +203,7 @@ pub struct Lighthouse {
     pub(crate) type_resolvers: HashMap<String, TypeResolverFn>,
     pub(crate) events: HashMap<String, EventFn>,
     pub(crate) builder_methods: HashMap<String, BuilderMethodFn>,
+    pub(crate) where_operators: Vec<(String, WhereOperatorFn)>,
     pub(crate) validators: HashMap<String, ValidatorFn>,
     pub(crate) complexities: HashMap<String, ComplexityFn>,
     pub(crate) ast_hooks: Vec<crate::lifecycle::AstHook>,
@@ -470,6 +473,30 @@ impl Lighthouse {
         F: Fn(&mut QuerySpec, &Json) + Send + Sync + 'static,
     {
         self.builder_methods.insert(name.into(), Arc::new(method));
+        self
+    }
+
+    /// Register a case-sensitive custom where-operator name and fallible typed leaf translator.
+    ///
+    /// The callback receives the prepared column and `None` for an omitted value or `Some(Json::Null)`
+    /// for explicit null. It returns `Result<Condition>` without mutating the surrounding query;
+    /// errors propagate through GraphQL instead of dropping the predicate. Unknown operator tokens fail.
+    /// The callback must be `Send + Sync + 'static` and is stored with this Lighthouse instance.
+    ///
+    /// Schema construction rejects invalid or reserved GraphQL enum names, duplicate registrations and
+    /// native names/internal tokens, including parsed native aliases and the `JsonLength` prefix.
+    /// The final `SQLOperator` canonical entry must appear once and map to itself; other enum entries
+    /// may alias its token only without shadowing a native operator. Built-ins and defaults remain.
+    ///
+    /// Translation applies to built-in condition-tree leaves, including nested `AND`, `OR`,
+    /// `HAS.condition` and `@whereHasConditions`, but not HAS-count comparisons. A custom
+    /// `@whereConditions(handler:)` replaces tree handling and takes precedence over leaf translation.
+    #[must_use]
+    pub fn where_operator<F>(mut self, name: impl Into<String>, operator: F) -> Self
+    where
+        F: Fn(&str, Option<&Json>) -> Result<Condition> + Send + Sync + 'static,
+    {
+        self.where_operators.push((name.into(), Arc::new(operator)));
         self
     }
 

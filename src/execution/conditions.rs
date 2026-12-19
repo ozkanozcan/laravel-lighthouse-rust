@@ -80,8 +80,8 @@ fn build(shared: &Shared, model_type: &str, value: &Json) -> Result<Condition> {
                     Condition::Not(Box::new(contains))
                 }
             }
-            length if length.starts_with("JsonLength") => {
-                let operator = match &length["JsonLength".len()..] {
+            length if length.starts_with(crate::query::JSON_LENGTH_PREFIX) => {
+                let operator = match &length[crate::query::JSON_LENGTH_PREFIX.len()..] {
                     "Eq" => Operator::Eq,
                     "Neq" => Operator::Ne,
                     "Lt" => Operator::Lt,
@@ -95,13 +95,19 @@ fn build(shared: &Shared, model_type: &str, value: &Json) -> Result<Condition> {
                     value: given.cloned().ok_or_else(missing)?,
                 }
             }
-            other => Condition::Compare {
-                column,
-                operator: Operator::parse(other)
-                    .ok_or_else(|| Error::client(format!("The operator {other} is not supported.")))?,
-                value: given.cloned().ok_or_else(missing)?,
-                part: None,
-            },
+            other => {
+                if let Some(condition) = crate::schema::operators::apply(&shared.lighthouse, other, &column, given) {
+                    condition?
+                } else {
+                    Condition::Compare {
+                        column,
+                        operator: Operator::parse(other)
+                            .ok_or_else(|| Error::client(format!("The operator {other} is not supported.")))?,
+                        value: given.cloned().ok_or_else(missing)?,
+                        part: None,
+                    }
+                }
+            }
         });
     }
 

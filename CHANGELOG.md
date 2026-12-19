@@ -4,6 +4,13 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project follows
 [Semantic Versioning](https://semver.org/) (0.x releases may change the API between minor versions).
 
+## [Unreleased]
+
+### Added
+
+- `Lighthouse::where_operator` for custom where-condition leaves with fallible typed translation, preserving
+  built-ins and defaults; custom HAS-count operators are not supported.
+
 ## [0.8.0] - 2026-12-19
 
 ### Added

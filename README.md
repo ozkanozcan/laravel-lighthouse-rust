@@ -510,6 +510,34 @@ handling. A non-null default can invoke the handler when input is omitted; expli
 default, while variable defaults follow GraphQL coercion. An unknown handler fails schema construction with
 `SchemaError::Definition`; an explicit handler must be a non-empty string.
 
+### Custom where operators
+
+Register a case-sensitive leaf operator with `Lighthouse::where_operator`; this example makes
+`{ column: ID, operator: DOUBLE_EQ, value: 2 }` compare `id` to `4`.
+The callback returns a typed condition or an error and receives `None` for missing values, distinct from explicit null.
+Nested conditions use it too, but HAS-count comparisons do not, and a custom `handler` still replaces tree handling.
+
+```rust
+use laravel_lighthouse::{Error, Lighthouse};
+use laravel_lighthouse::query::Condition;
+use serde_json::Value;
+
+let lighthouse = Lighthouse::new()
+    .schema_sdl(r#"
+        type User { id: ID! }
+        type Query {
+            users(where: _ @whereConditions(columns: ["id"])): [User!]! @all
+        }
+    "#)
+    .where_operator("DOUBLE_EQ", |column, value| {
+        let value = value
+            .and_then(Value::as_i64)
+            .and_then(|value| value.checked_mul(2))
+            .ok_or_else(|| Error::client("DOUBLE_EQ requires a doubling-safe integer."))?;
+        Ok(Condition::eq(column, value))
+    });
+```
+
 ## More hooks
 
 | Directive | Register with |

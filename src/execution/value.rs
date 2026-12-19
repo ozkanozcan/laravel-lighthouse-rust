@@ -31,15 +31,7 @@ impl Enums {
                     ty.name.clone(),
                     values
                         .iter()
-                        .map(|value| {
-                            let internal = value
-                                .directive("enum")
-                                .and_then(|directive| directive.args.get("value"))
-                                .and_then(|value| value.clone().into_json().ok())
-                                .unwrap_or_else(|| Json::String(value.name.clone()));
-
-                            (value.name.clone(), internal)
-                        })
+                        .map(|value| (value.name.clone(), value.internal_value()))
                         .collect(),
                 );
             }

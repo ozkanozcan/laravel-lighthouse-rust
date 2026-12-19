@@ -171,6 +171,7 @@ impl GraphQL {
             directives::validate_reserved_source(&document)?;
         }
         let generated = manipulate::transform(&mut document, &lighthouse.settings)?;
+        crate::schema::operators::prepare(&mut document, &mut lighthouse)?;
         for hook in &lighthouse.ast_hooks {
             hook(crate::lifecycle::ManipulateAST {
                 document: &mut document,
@@ -186,6 +187,7 @@ impl GraphQL {
         directives::validate_constants(&document)?;
         directives::validate_discarded_constants(&document, &generated.discarded_fields)?;
         check_type_hooks(&document, &lighthouse)?;
+        crate::schema::operators::validate(&document, &lighthouse)?;
 
         if document.types.contains_key("Subscription") {
             return Err(SchemaError::definition(

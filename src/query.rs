@@ -3,6 +3,8 @@
 
 use serde_json::Value as Json;
 
+pub(crate) const JSON_LENGTH_PREFIX: &str = "JsonLength";
+
 /// A comparison operator, as `@where(operator: "...")` names it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Operator {

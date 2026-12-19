@@ -707,7 +707,7 @@ fn condition_types(name: &str, column_type: &str, description: &str) -> Vec<Type
     ]
 }
 
-fn sql_operator() -> TypeDef {
+pub(super) fn sql_operator() -> TypeDef {
     enum_type(
         "SQLOperator",
         "The available SQL operators that are used to filter query results.",

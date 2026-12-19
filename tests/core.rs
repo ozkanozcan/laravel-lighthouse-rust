@@ -27,6 +27,7 @@ use std::sync::{Arc, Mutex};
 
 use futures_util::future::BoxFuture;
 use laravel_lighthouse::query::{Aggregate, Condition, Operator, QuerySpec};
+use laravel_lighthouse::schema::{Directive, Kind, document::EnumValueDef};
 use laravel_lighthouse::{Context, DataSource, GraphQL, Lighthouse, Mutation, MutationOutput, Row, SchemaError};
 use serde_json::{Value, json};
 
@@ -600,4 +601,392 @@ async fn nullable_field_failure_preserves_original_success_fixture() {
     assert_eq!(response["errors"][0]["message"], "Internal server error");
     assert_eq!(response["errors"][0]["extensions"], json!({"debugMessage":"fail"}));
     assert_eq!(response["errors"][0]["path"], json!(["fail"]));
+}
+
+const S5A_USERS_SCHEMA: &str = r#"
+    type User { id: ID! }
+    type Query { users(where: _ @whereConditions(columns: ["id"])): [User!]! @all }
+"#;
+
+fn s5a_users_schema() -> Lighthouse {
+    Lighthouse::new().schema_sdl(S5A_USERS_SCHEMA)
+}
+
+fn s5a_operator_rows() -> Arc<Memory> {
+    Memory::with("users", json!([{ "id": 2 }, { "id": 4 }]))
+}
+
+fn s5a_with_operators(
+    lighthouse: Lighthouse,
+    change: impl Fn(&mut Vec<EnumValueDef>) + Send + Sync + 'static,
+) -> Lighthouse {
+    lighthouse.manipulate_ast(move |event| {
+        let Kind::Enum { values } = &mut event.document.types.get_mut("SQLOperator").unwrap().kind else {
+            panic!("SQLOperator should be an enum");
+        };
+        change(values);
+        Ok(())
+    })
+}
+
+fn s5a_alias(name: &str, internal: &str) -> EnumValueDef {
+    EnumValueDef {
+        name: name.to_owned(),
+        description: None,
+        directives: vec![Directive::new("enum").arg("value", internal)],
+    }
+}
+
+fn s5a_reject(lighthouse: Lighthouse, fragments: &[&str]) {
+    let error = GraphQL::build(lighthouse).expect_err("invalid operator configuration should fail");
+    let SchemaError::Definition(message) = error else {
+        panic!("{error}");
+    };
+    for fragment in fragments {
+        assert!(message.contains(fragment), "{message}");
+    }
+}
+
+fn s5a_registered_operator_schema() -> Lighthouse {
+    s5a_users_schema().where_operator("DOUBLE_EQ", |column, value| {
+        let value = value
+            .and_then(Value::as_i64)
+            .and_then(|value| value.checked_mul(2))
+            .ok_or_else(|| laravel_lighthouse::Error::client("DOUBLE_EQ requires a doubling-safe integer."))?;
+        Ok(Condition::eq(column, value))
+    })
+}
+
+fn s5a_operator_schema() -> Lighthouse {
+    s5a_registered_operator_schema()
+}
+
+#[tokio::test]
+async fn registered_where_operator_translates_leaf_value() {
+    let graphql = GraphQL::build(s5a_operator_schema()).expect("the advertised operator schema should build");
+    assert!(graphql.sdl_sorted().contains("DOUBLE_EQ"));
+    let source = Memory::with("users", json!([{ "id": 2 }, { "id": 4 }]));
+    let response = run(
+        &graphql,
+        source,
+        "{ users(where: { column: ID, operator: DOUBLE_EQ, value: 2 }) { id } }",
+    )
+    .await;
+    println!("S5A_TRACER_RESPONSE {response}");
+    assert_eq!(response, json!({ "data": { "users": [{ "id": "4" }] } }));
+}
+
+#[tokio::test]
+async fn registered_where_operator_supplies_generated_enum() {
+    let graphql =
+        GraphQL::build(s5a_registered_operator_schema()).expect("the registered operator schema should build");
+    let source = s5a_operator_rows();
+    let response = run(
+        &graphql,
+        source,
+        "{ users(where: { column: ID, operator: DOUBLE_EQ, value: 2 }) { id } }",
+    )
+    .await;
+    println!("S5A_GENERATED_RESPONSE {response}");
+    assert_eq!(response, json!({ "data": { "users": [{ "id": "4" }] } }));
+    assert!(graphql.sdl_sorted().contains("DOUBLE_EQ"));
+}
+
+#[test]
+fn registered_where_operators_reject_duplicate_names() {
+    s5a_reject(
+        s5a_registered_operator_schema().where_operator("DOUBLE_EQ", |column, value| {
+            Ok(Condition::eq(column, value.cloned().unwrap_or(Value::Null)))
+        }),
+        &["DOUBLE_EQ", "registered more than once"],
+    );
+}
+
+fn s5a_unused_operator(name: &str) -> Lighthouse {
+    Lighthouse::new()
+        .schema_sdl("type Query { value: Int }")
+        .where_operator(name, |column, value| {
+            Ok(Condition::eq(column, value.cloned().unwrap_or(Value::Null)))
+        })
+}
+
+#[test]
+fn registered_where_operators_reject_invalid_enum_names() {
+    for name in ["", "9BAD", "BAD-NAME", "BAD NAME", " BAD", "X} enum Other { Y"] {
+        s5a_reject(s5a_unused_operator(name), &["valid GraphQL enum name"]);
+    }
+}
+
+#[test]
+fn registered_where_operators_reject_reserved_enum_names() {
+    for name in ["__PRIVATE", "true", "false", "null"] {
+        s5a_reject(s5a_unused_operator(name), &[name, "reserved"]);
+    }
+}
+
+#[test]
+fn registered_where_operators_reject_native_names_and_internal_values() {
+    for name in ["EQ", "JSON_CONTAINS", "In", "Null", "JsonLengthEq"] {
+        s5a_reject(s5a_unused_operator(name), &[name, "native operator"]);
+    }
+}
+
+#[test]
+fn registered_where_operators_reject_native_parse_aliases() {
+    for name in ["ILIKE", "ilike", "LiKe", "like"] {
+        s5a_reject(s5a_unused_operator(name), &[name, "native operator"]);
+    }
+}
+
+#[test]
+fn registered_where_operators_reject_native_json_length_prefix() {
+    for name in ["JsonLengthUnexpected", "JsonLength"] {
+        s5a_reject(s5a_unused_operator(name), &[name, "native operator"]);
+    }
+}
+
+#[test]
+fn registered_where_operators_reject_final_ast_removal() {
+    s5a_reject(
+        s5a_with_operators(s5a_registered_operator_schema(), |values| {
+            values.retain(|value| value.name != "DOUBLE_EQ");
+        }),
+        &["DOUBLE_EQ", "missing from final SQLOperator"],
+    );
+}
+
+#[test]
+fn registered_where_operators_reject_final_ast_remapping() {
+    for target in [json!("="), json!("OTHER"), json!(7)] {
+        s5a_reject(
+            s5a_with_operators(s5a_registered_operator_schema(), move |values| {
+                let value = values.iter_mut().find(|value| value.name == "DOUBLE_EQ").unwrap();
+                value.directives.push(
+                    Directive::new("enum").arg("value", async_graphql::Value::from_json(target.clone()).unwrap()),
+                );
+            }),
+            &["DOUBLE_EQ", "must map to itself"],
+        );
+    }
+}
+
+#[test]
+fn registered_where_operators_reject_shadowed_native_aliases() {
+    for alias in ["EQ", "ILIKE", "Null", "JsonLengthHidden"] {
+        s5a_reject(
+            s5a_with_operators(s5a_registered_operator_schema(), move |values| {
+                values.retain(|value| value.name != alias);
+                values.push(s5a_alias(alias, "DOUBLE_EQ"));
+            }),
+            &[alias, "shadows a native operator"],
+        );
+    }
+}
+
+#[test]
+fn registered_where_operators_reject_duplicate_final_enum_entries() {
+    s5a_reject(
+        s5a_with_operators(s5a_registered_operator_schema(), |values| {
+            let value = values.iter().find(|value| value.name == "DOUBLE_EQ").unwrap().clone();
+            values.push(value);
+        }),
+        &["DOUBLE_EQ", "more than once in final SQLOperator"],
+    );
+}
+
+#[tokio::test]
+async fn registered_where_operator_alias_and_default_controls() {
+    let graphql = GraphQL::build(s5a_with_operators(
+        s5a_registered_operator_schema()
+            .where_operator("ZZ_EQ", |_, _| {
+                Err(laravel_lighthouse::Error::client("unused operator"))
+            })
+            .where_operator("AA_EQ", |_, _| {
+                Err(laravel_lighthouse::Error::client("unused operator"))
+            }),
+        |values| {
+            for (name, internal) in [("TWICE", "DOUBLE_EQ"), ("PLAIN_EQ", "=")] {
+                values.push(s5a_alias(name, internal));
+            }
+        },
+    ))
+    .unwrap();
+
+    let operator = graphql.document().types.get("SQLOperator").unwrap();
+    let Kind::Enum { values } = &operator.kind else {
+        panic!("operator enum")
+    };
+    let names: Vec<_> = values
+        .iter()
+        .filter(|value| ["AA_EQ", "DOUBLE_EQ", "ZZ_EQ"].contains(&value.name.as_str()))
+        .map(|value| value.name.as_str())
+        .collect();
+    assert_eq!(names, ["AA_EQ", "DOUBLE_EQ", "ZZ_EQ"]);
+    let source = s5a_operator_rows();
+    let response = run(
+        &graphql,
+        source,
+        "{
+        native: users(where: { column: ID, operator: EQ, value: 2 }) { id }
+        defaulted: users(where: { column: ID, value: 2 }) { id }
+        nativeAlias: users(where: { column: ID, operator: PLAIN_EQ, value: 2 }) { id }
+        customAlias: users(where: { column: ID, operator: TWICE, value: 2 }) { id }
+        omitted: users { id }
+        explicitNull: users(where: null) { id }
+    }",
+    )
+    .await;
+    assert_eq!(
+        response,
+        json!({"data": {
+            "native": [{"id":"2"}], "defaulted": [{"id":"2"}], "nativeAlias": [{"id":"2"}],
+            "customAlias": [{"id":"4"}], "omitted": [{"id":"2"},{"id":"4"}], "explicitNull": [{"id":"2"},{"id":"4"}]
+        }})
+    );
+}
+
+#[test]
+fn registered_where_operator_does_not_activate_unused_schemas() {
+    let plain = GraphQL::build(Lighthouse::new().schema_sdl("type Query { value: Int }")).unwrap();
+    for name in ["DOUBLE_EQ", "_", "True", "double_eq"] {
+        let graphql = GraphQL::build(s5a_unused_operator(name)).unwrap();
+        assert_eq!(graphql.sdl_sorted(), plain.sdl_sorted());
+        assert!(!graphql.document().types.contains_key("SQLOperator"));
+        GraphQL::build(graphql.lighthouse().clone()).expect("a cloned validated registration should build again");
+    }
+}
+
+#[tokio::test]
+async fn registered_where_operator_source_enum_and_registration_scope_controls() {
+    let schema = |internal: &str| {
+        format!(
+            r#"
+        enum SQLOperator {{ EQ @enum(value: "=") GTE @enum(value: ">=") DOUBLE_EQ @enum(value: "{internal}") ILIKE @enum(value: "=") }}
+        type User {{ id: ID! }}
+        type Query {{ users(where: _ @whereConditions(columns: ["id"])): [User!]! @all }}
+    "#
+        )
+    };
+    for (lighthouse, expected) in [
+        (Lighthouse::new().schema_sdl(schema("=")), "2"),
+        (s5a_registered_operator_schema().schema_sdl(schema("DOUBLE_EQ")), "4"),
+    ] {
+        let graphql = GraphQL::build(lighthouse).unwrap();
+        let source = s5a_operator_rows();
+        let response = run(
+            &graphql,
+            source,
+            "{ users(where: { column: ID, operator: DOUBLE_EQ, value: 2 }) { id } }",
+        )
+        .await;
+        assert_eq!(response, json!({"data":{"users":[{"id":expected}]}}));
+    }
+    s5a_reject(
+        s5a_registered_operator_schema().schema_sdl(schema("=")),
+        &["DOUBLE_EQ", "must map to itself"],
+    );
+}
+
+#[tokio::test]
+async fn registered_where_operator_runtime_value_and_error_controls() {
+    let graphql = GraphQL::build(s5a_with_operators(
+        s5a_registered_operator_schema().where_operator("OPTION_EQ", |column, value| {
+            Ok(Condition::eq(
+                column,
+                match value {
+                    None => json!(2),
+                    Some(Value::Null) => json!(4),
+                    Some(value) => value.clone(),
+                },
+            ))
+        }),
+        |values| values.push(s5a_alias("UNKNOWN_TOKEN", "UNREGISTERED_INTERNAL")),
+    ))
+    .unwrap();
+    let source = s5a_operator_rows;
+    let response = run(
+        &graphql,
+        source(),
+        "{
+        literal: users(where: {column: ID, operator: DOUBLE_EQ, value: 2}) {id}
+        missing: users(where: {column: ID, operator: OPTION_EQ}) {id}
+        explicitNull: users(where: {column: ID, operator: OPTION_EQ, value: null}) {id}
+    }",
+    )
+    .await;
+    assert_eq!(
+        response,
+        json!({"data":{"literal":[{"id":"4"}],"missing":[{"id":"2"}],"explicitNull":[{"id":"4"}]}})
+    );
+    let aliased = GraphQL::build(s5a_with_operators(s5a_registered_operator_schema(), |values| {
+        values.push(s5a_alias("TWICE", "DOUBLE_EQ"));
+    }))
+    .unwrap();
+    for (graphql, operator) in [(&graphql, "DOUBLE_EQ"), (&aliased, "TWICE")] {
+        let request = laravel_lighthouse::Request::new(
+            "query($where: QueryUsersWhereWhereConditions) {users(where: $where) {id}}",
+        )
+        .variables(laravel_lighthouse::Variables::from_json(
+            json!({"where":{"column":"ID","operator":operator,"value":2}}),
+        ));
+        let response = graphql.execute_json(request, Context::new(source())).await;
+        assert_eq!(response, json!({"data":{"users":[{"id":"4"}]}}));
+    }
+    for (predicate, message) in [
+        ("column: ID, operator: BOGUS, value: 2", "BOGUS"),
+        (
+            "column: ID, operator: UNKNOWN_TOKEN, value: 2",
+            "The operator UNREGISTERED_INTERNAL is not supported.",
+        ),
+        (
+            "column: ID, operator: DOUBLE_EQ, value: \"bad\"",
+            "DOUBLE_EQ requires a doubling-safe integer.",
+        ),
+        (
+            "column: ID, operator: DOUBLE_EQ, value: null",
+            "DOUBLE_EQ requires a doubling-safe integer.",
+        ),
+        (
+            "column: ID, operator: DOUBLE_EQ",
+            "DOUBLE_EQ requires a doubling-safe integer.",
+        ),
+        ("column: NOPE, operator: DOUBLE_EQ, value: 2", "NOPE"),
+    ] {
+        let response = run(&graphql, source(), &format!("{{users(where: {{{predicate}}}) {{id}}}}")).await;
+        assert!(response["data"].is_null(), "{response}");
+        assert!(
+            response["errors"].as_array().is_some_and(|errors| errors
+                .iter()
+                .any(|error| error["message"].as_str().is_some_and(|text| text.contains(message)))),
+            "{response}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn registered_where_operator_instance_and_handler_controls() {
+    let first = GraphQL::build(s5a_registered_operator_schema()).unwrap();
+    let second =
+        GraphQL::build(s5a_users_schema().where_operator("DOUBLE_EQ", |column, _| Ok(Condition::eq(column, 2))))
+            .unwrap();
+    let query = "{users(where: {column: ID, operator: DOUBLE_EQ, value: 2}) {id}}";
+    for (graphql, expected) in [(&first, "4"), (&second, "2"), (&first, "4")] {
+        let response = run(graphql, s5a_operator_rows(), query).await;
+        assert_eq!(response, json!({"data":{"users":[{"id":expected}]}}));
+    }
+    let plain = GraphQL::build(s5a_users_schema()).unwrap();
+    let response = run(&plain, s5a_operator_rows(), query).await;
+    assert!(
+        response["data"].is_null()
+            && response["errors"][0]["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("DOUBLE_EQ")),
+        "{response}"
+    );
+    let handled = GraphQL::build(Lighthouse::new().schema_sdl(
+        "type User {id: ID!} type Query {users(where: _ @whereConditions(columns: [\"id\"], handler: \"Existing\")): [User!]! @all}",
+    ).where_operator("DOUBLE_EQ", |_, _| Err(laravel_lighthouse::Error::client("leaf callback must not run")))
+      .builder_method("Existing", |query, value| { query.where_eq(value["column"].as_str().unwrap(), value["value"].clone()); })).unwrap();
+    let response = run(&handled, s5a_operator_rows(), query).await;
+    assert_eq!(response, json!({"data":{"users":[{"id":"2"}]}}));
 }

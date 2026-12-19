@@ -64,6 +64,24 @@ No PHP code was copied. These native GraphQL HTTP tests are not upstream test po
 
 Traversal is JSON object-only; array indexing and PHP special path tokens are outside this contract.
 
+## Native custom where operators (not PHP ports)
+
+Native design informed by nuwave/lighthouse v6.77.1, commit **`66fcd2d85abd64891ffed227ab884c2ce174ed7f`**,
+[`Operator.php`](https://github.com/nuwave/lighthouse/blob/66fcd2d85abd64891ffed227ab884c2ce174ed7f/src/WhereConditions/Operator.php)
+and [`SQLOperator.php`](https://github.com/nuwave/lighthouse/blob/66fcd2d85abd64891ffed227ab884c2ce174ed7f/src/WhereConditions/SQLOperator.php).
+Implementation sources were consulted, not executed or copied; these tests are not upstream test ports.
+
+- `core.rs::registered_where_operator_translates_leaf_value` and
+  `registered_where_operator_supplies_generated_enum`: typed translation and generated exposure.
+- `core.rs::registered_where_operators_reject_*`: invalid/reserved/duplicate names, native conflicts and final-AST validation.
+- `core.rs::registered_where_operator_alias_and_default_controls`,
+  `registered_where_operator_runtime_value_and_error_controls` and
+  `registered_where_operator_instance_and_handler_controls`: aliases/defaults, missing/null, errors and handler precedence.
+- `core.rs::registered_where_operator_source_enum_and_registration_scope_controls` and
+  `registered_where_operator_does_not_activate_unused_schemas`: source enums and registration scope.
+- `advanced.rs::registered_where_operator_preserves_nested_related_and_paginated_constraints`: SQLite nested/related
+  conditions, scopes, ordering, filtered pagination, callback errors and HAS-count rejection; not PostgreSQL or full PHP parity.
+
 ## Native handler characterization (not PHP ports)
 
 - `core.rs::where_conditions_rejects_unknown_handler_at_schema_build`,

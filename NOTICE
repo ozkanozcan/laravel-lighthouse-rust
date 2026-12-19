@@ -23,6 +23,10 @@ Native output rename behavior was informed by nuwave/lighthouse v6.77.1
 (7129f8a374a0fa604800440050edb827a3d9113e), data_get. These implementation sources were consulted,
 not executed or copied; the native tests listed in tests/PORTS.md are not upstream test ports.
 
+Native custom where-operator registration was informed by nuwave/lighthouse v6.77.1
+(66fcd2d85abd64891ffed227ab884c2ce174ed7f), src/WhereConditions/Operator.php and SQLOperator.php.
+These sources were consulted, not executed or copied; the tests in tests/PORTS.md are not upstream test ports.
+
 The schema in graphql/schema.graphql is Lighthouse's default schema. The original is licensed under the MIT License:
 
 

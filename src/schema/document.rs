@@ -345,6 +345,15 @@ pub struct EnumValueDef {
     pub directives: Vec<Directive>,
 }
 
+impl EnumValueDef {
+    pub(crate) fn internal_value(&self) -> serde_json::Value {
+        self.directive("enum")
+            .and_then(|directive| directive.args.get("value"))
+            .and_then(|value| value.clone().into_json().ok())
+            .unwrap_or_else(|| serde_json::Value::String(self.name.clone()))
+    }
+}
+
 impl HasDirectives for EnumValueDef {
     fn directives(&self) -> &[Directive] {
         &self.directives

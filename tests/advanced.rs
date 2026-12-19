@@ -736,3 +736,108 @@ async fn where_auth_limits_rows_to_the_signed_in_user() {
     let response = app.graphql("{ myPosts { id } }").acting_as(&abigail).await;
     assert_eq!(ids(&response, "data.myPosts"), ["3", "4"]);
 }
+
+#[laravel::test]
+async fn registered_where_operator_preserves_nested_related_and_paginated_constraints() {
+    use laravel::db::{self, values};
+    use laravel_lighthouse::query::{Condition, Operator};
+    use laravel_lighthouse::{Lighthouse, LighthouseServiceProvider};
+
+    let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let callback_calls = std::sync::Arc::clone(&calls);
+    let lighthouse = Lighthouse::new()
+        .schema_sdl(
+            r#"
+        type Query {
+            posts(where: _ @whereConditions(columns: ["votes", "published"])): [Post!]!
+                @paginate(defaultCount: 1, scopes: ["published"]) @where(key: "user_id", value: 1)
+                @orderBy(column: "id", direction: DESC)
+            users(where: _ @whereConditions): [User!]! @all @orderBy(column: "id")
+            usersHaving(hasPosts: _ @whereHasConditions(relation: "posts", columns: ["votes", "published"])): [User!]!
+                @paginate(defaultCount: 10) @orderBy(column: "id")
+        }
+        type User { id: ID! posts: [Post!]! @hasMany }
+        type Post { id: ID! }
+    "#,
+        )
+        .where_operator("DOUBLE_GT", move |column, value| {
+            callback_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let value = value
+                .and_then(serde_json::Value::as_i64)
+                .and_then(|value| value.checked_mul(2))
+                .ok_or_else(|| laravel_lighthouse::Error::client("DOUBLE_GT requires an integer."))?;
+            Ok(Condition::compare(column, Operator::Gt, value))
+        })
+        .scope("Post", "published", |query, _| {
+            query.where_eq("published", true);
+        })
+        .global_scope("Post", "visible", |query| {
+            query.filter(Condition::compare("id", Operator::Ne, 3));
+            query.filter(Condition::compare("id", Operator::Ne, 6));
+            query.filter(Condition::compare("id", Operator::Ne, 10));
+        });
+    let app = common::app_from(common::configure_with(
+        LighthouseServiceProvider::new(lighthouse)
+            .model::<common::User>()
+            .model::<common::Post>(),
+    ))
+    .await;
+    app.scope(async || {
+        db::table("posts")
+            .insert([
+                values! { user_id: 1, title: "Twelve", votes: 12, published: true },
+                values! { user_id: 1, title: "Hidden fourteen", votes: 14, published: true },
+                values! { user_id: 1, title: "Sixteen", votes: 16, published: true },
+                values! { user_id: 1, title: "Unpublished alternative", votes: 999, published: false },
+                values! { user_id: 2, title: "Other parent alternative", votes: 12, published: true },
+                values! { user_id: 3, title: "Only hidden match", votes: 12, published: true },
+            ])
+            .await?;
+        Ok::<_, laravel::Error>(())
+    })
+    .await
+    .unwrap();
+    app.graphql(
+        r#"{
+        posts(first: 1, page: 2, where: {AND: [
+            {column: VOTES, operator: DOUBLE_GT, value: 5},
+            {OR: [{column: VOTES, value: 5}, {column: VOTES, value: 12},
+                {column: VOTES, value: 16}, {column: VOTES, value: 999}]}
+        ]}) {data {id} paginatorInfo {total count currentPage}}
+        users(where: {HAS: {relation: "posts", condition: {AND: [
+            {column: "votes", operator: DOUBLE_GT, value: 5}, {column: "published", value: true}
+        ]}}}) {id}
+        usersHaving(hasPosts: {AND: [
+            {column: VOTES, operator: DOUBLE_GT, value: 5}, {column: PUBLISHED, value: true}
+        ]}) {data {id} paginatorInfo {total count}}
+    }"#,
+    )
+    .await
+    .assert_graphql_ok()
+    .assert_json_path(
+        "data",
+        json!({
+            "posts": {"data":[{"id":"5"}],"paginatorInfo":{"total":2,"count":1,"currentPage":2}},
+            "users":[{"id":"1"},{"id":"2"}],
+            "usersHaving":{"data":[{"id":"1"},{"id":"2"}],"paginatorInfo":{"total":2,"count":2}}
+        }),
+    );
+    for (query, message) in [
+        (
+            "{users(where: {HAS: {relation: \"posts\", operator: DOUBLE_GT, amount: 1}}) {id}}",
+            "The operator DOUBLE_GT is not supported.",
+        ),
+        (
+            "{posts(where: {column: VOTES, operator: DOUBLE_GT, value: \"bad\"}) {data {id}}}",
+            "DOUBLE_GT requires an integer.",
+        ),
+    ] {
+        let before = calls.load(std::sync::atomic::Ordering::SeqCst);
+        let response = app.graphql(query).await;
+        response.assert_graphql_error_message(message);
+        assert!(response.json()["data"].is_null(), "{}", response.json());
+        if query.contains("amount: 1") {
+            assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), before);
+        }
+    }
+}

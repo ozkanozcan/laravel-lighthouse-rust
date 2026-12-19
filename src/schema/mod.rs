@@ -4,6 +4,7 @@ pub mod directives;
 pub mod document;
 pub mod extensions;
 pub mod manipulate;
+pub(crate) mod operators;
 mod parser_checks;
 pub mod source;
 

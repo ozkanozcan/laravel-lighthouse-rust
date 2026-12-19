@@ -501,6 +501,11 @@ header. `@node` adds the Relay `Node` interface and `Query.node(id:)`, and `@glo
 - Records are JSON rows from the query builder; relations follow Eloquent's key conventions (or directive arguments)
   instead of model relation methods. `@count(relation:)`, `@aggregate(relation:)`, `@with`, `@withCount`,
   `@lazyLoad`, `@whereAuth`, `HAS` conditions and nested mutations name a relation field of the type.
+- `@create`, `@update`, `@upsert`, `@delete` and the nested mutations write through the query builder, so they do
+  not run the hooks of a registered model (`creating`, `deleting` and the others). `.model::<M>()` takes only the
+  table, key and timestamp columns from the model. A mutation that needs the hooks calls the model in a `@field`
+  resolver, as in `createNote(title: String!): Note! @field(resolver: "CreateNote")` with
+  `.resolver("CreateNote", |info| async move { ... Note::create().title(title).await ... })`.
 - `@hasOneThrough` and `@hasManyThrough` need the `through` model; irregular morph names need `morphName`.
 - `@find` needs at least one argument with a query directive (`@eq`, `@whereKey`, ...).
 - Paginated relations run one query per parent; plain relations are batched.

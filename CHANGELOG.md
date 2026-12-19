@@ -4,6 +4,13 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project follows
 [Semantic Versioning](https://semver.org/) (0.x releases may change the API between minor versions).
 
+## [Unreleased]
+
+### Added
+
+- Opt in to Laravel model hooks and events for create, update, upsert and delete mutations with
+  `LighthouseServiceProvider::model_with_hooks` ([#18](https://github.com/ozkanozcan/laravel-lighthouse-rust/issues/18)).
+
 ## [0.7.0] - 2026-12-19
 
 ### Added

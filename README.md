@@ -213,6 +213,38 @@ LighthouseServiceProvider::new(lighthouse)
     .searchable(Post::search); // @search, through #[model(searchable)]
 ```
 
+### Model hooks for mutations
+
+By default, `.model::<Note>()` registers table metadata and mutations use the query builder.
+To run Laravel's model hooks and dispatch model events, opt in per table. Supply a typed input
+for the values your schema allows clients to write.
+
+```rust
+use laravel::model::Fill;
+use serde::Deserialize;
+
+#[derive(Deserialize, Fill)]
+#[serde(deny_unknown_fields)]
+#[fills(Note)]
+struct NoteInput {
+    title: String,
+}
+
+let provider = LighthouseServiceProvider::new(lighthouse)
+    .model_with_hooks::<Note, NoteInput>();
+```
+
+With a `#[model(hooks)]` model, `@create` runs `creating`, `@update` runs `updating`, and `@upsert`
+uses the corresponding path. `@delete` runs `deleting` for each selected row. Laravel dispatches
+`Created`, `Updated` and `Deleted` with its usual transaction semantics. Keep transactional mutations
+enabled so a failing hook rolls back the field, including earlier writes in a batch.
+
+All types sharing a table use the same registration. The input receives the prepared column
+values after argument directives, excluding the lookup key on updates. Account for omitted
+fields in partial updates. Deserialization errors fail the mutation. Use this with default-connection
+models without soft deletes. Pivot inserts and bulk relationship updates still use the query builder.
+See [the SQLite example](tests/model_hooks.rs) for hook and event registration.
+
 For token APIs, use `.auth_via::<ApiTokens>()` with your `RequestGuard`; guests are not rejected, `@guard` does that
 per field.
 
@@ -483,7 +515,7 @@ header. `@node` adds the Relay `Node` interface and `Query.node(id:)`, and `@glo
 
 - Resolvers, scopes, builders, gates, scalars, validators, type resolvers, events and searches are Rust functions
   registered by name, not PHP classes.
-- Records are JSON rows from the query builder; relations follow Eloquent's key conventions (or directive arguments)
+- Records are JSON rows from the query builder (see [model hooks](#model-hooks-for-mutations) for opt-in writes); relations follow Eloquent's key conventions (or directive arguments)
   instead of model relation methods. `@count(relation:)`, `@aggregate(relation:)`, `@with`, `@withCount`,
   `@lazyLoad`, `@whereAuth`, `HAS` conditions and nested mutations name a relation field of the type.
 - `@hasOneThrough` and `@hasManyThrough` need the `through` model; irregular morph names need `morphName`.

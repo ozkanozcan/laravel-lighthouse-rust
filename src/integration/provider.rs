@@ -15,7 +15,7 @@ use serde_json::Value as Json;
 
 use super::config::LighthouseConfig;
 use super::server::{LighthouseServer, UserResolver, graphql};
-use super::source::{LaravelSource, TableInfo};
+use super::source::{LaravelSource, ModelWrites, TableInfo};
 use crate::datasource::AuthUser;
 use crate::error::Error;
 use crate::execution::GraphQL;
@@ -124,6 +124,24 @@ impl LighthouseServiceProvider {
         self
     }
 
+    /// Register the model and opt its table into Laravel model writes for create, update,
+    /// upsert and delete. The input deserializes the prepared column values and fills the
+    /// model. Use a strict input type that accepts only the intended writable columns.
+    ///
+    /// All GraphQL types sharing the table use this registration. Requires the default
+    /// connection and a model without soft deletes. Pivot and bulk relationship changes
+    /// use the query builder.
+    #[must_use]
+    pub fn model_with_hooks<M, I>(mut self) -> Self
+    where
+        M: Model,
+        I: serde::de::DeserializeOwned + ::laravel::model::Fill<M> + 'static,
+    {
+        self = self.model::<M>();
+        self.tables.entry(M::META.table.to_owned()).or_default().writes = Some(ModelWrites::new::<M, I>());
+        self
+    }
+
     /// Map the GraphQL type named like the model struct to the model's table, key and timestamp columns.
     #[must_use]
     pub fn model<M: Model>(self) -> Self {
@@ -139,6 +157,7 @@ impl LighthouseServiceProvider {
         self.tables.insert(
             M::META.table.to_owned(),
             TableInfo {
+                writes: self.tables.get(M::META.table).and_then(|info| info.writes),
                 created_at: M::META.created_at.map(|stamp| stamp.name.to_owned()),
                 updated_at: M::META.updated_at.map(|stamp| stamp.name.to_owned()),
                 deleted_at: M::META
@@ -240,6 +259,16 @@ impl LighthouseServiceProvider {
         }
 
         let graphql = GraphQL::build(lighthouse).map_err(to_laravel)?;
+        for (table, info) in &self.tables {
+            if info
+                .writes
+                .is_some_and(|writes| !writes.default_connection || info.deleted_at.is_some())
+            {
+                return Err(::laravel::Error::msg(format!(
+                    "Model hooks on {table} require the default connection and a model without soft deletes"
+                )));
+            }
+        }
         let source = LaravelSource::new(self.tables.clone(), section.transactional_mutations);
 
         Ok(LighthouseServer::new(graphql, source, self.user))

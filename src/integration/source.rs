@@ -1,5 +1,9 @@
 //! The [`DataSource`] on the framework's query builder, validation, hashing and rate limiter.
 
+mod writes;
+
+pub(super) use writes::ModelWrites;
+
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -100,8 +104,9 @@ fn binds(values: &[Json]) -> Vec<db::Value<'static>> {
 }
 
 /// What the data source knows about a table.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Clone, Default)]
 pub(crate) struct TableInfo {
+    pub(super) writes: Option<ModelWrites>,
     pub(crate) created_at: Option<String>,
     pub(crate) updated_at: Option<String>,
     pub(crate) deleted_at: Option<String>,
@@ -341,6 +346,7 @@ impl LaravelSource {
                 .then(|| name.to_owned())
         };
         let found = TableInfo {
+            writes: None,
             created_at: has("created_at"),
             updated_at: has("updated_at"),
             deleted_at: has("deleted_at"),
@@ -386,6 +392,10 @@ async fn find(table: &str, key: &str, id: &Json) -> ::laravel::Result<Option<Row
 }
 
 async fn create(table: &str, key: &str, mut row: Row, info: &TableInfo) -> ::laravel::Result<Option<Row>> {
+    if let Some(writes) = info.writes {
+        return (writes.save)(key, None, row).await;
+    }
+
     for column in [&info.created_at, &info.updated_at].into_iter().flatten() {
         row.entry(column.clone()).or_insert_with(now);
     }
@@ -403,6 +413,10 @@ async fn create(table: &str, key: &str, mut row: Row, info: &TableInfo) -> ::lar
 }
 
 async fn update(table: &str, key: &str, id: &Json, mut row: Row, info: &TableInfo) -> ::laravel::Result<Option<Row>> {
+    if let Some(writes) = info.writes {
+        return (writes.save)(key, Some(id.clone()), row).await;
+    }
+
     let existing = find(table, key, id).await?;
     let trashed = existing.as_ref().is_some_and(|existing| {
         info.deleted_at
@@ -476,7 +490,11 @@ async fn run(mutation: &Mutation, tables: &Tables) -> ::laravel::Result<Mutation
             }
         }
         Mutation::Delete { query, force } => {
-            let rows: Vec<DynRow> = builder(query, tables, true).get().await?;
+            let selection = builder(query, tables, true);
+            if let Some(writes) = info(&query.table).writes {
+                return (writes.delete)(selection).await.map(MutationOutput::Many);
+            }
+            let rows: Vec<DynRow> = selection.get().await?;
             if !rows.is_empty() {
                 let soft = info(&query.table).deleted_at.filter(|_| !force);
                 match soft {

@@ -7,7 +7,7 @@ use std::sync::Arc;
 use async_graphql::dataloader::Loader;
 use serde_json::Value as Json;
 
-use super::plan::Relation;
+use super::plan::{Pivot, Relation};
 use crate::datasource::{DataSource, Row};
 use crate::error::Error;
 use crate::query::{Aggregate, Condition, QuerySpec};
@@ -128,6 +128,67 @@ fn group_by_batch<K: Clone, B: ?Sized>(keys: &[K], batch_id: impl Fn(&K) -> (&st
     groups.into_iter().map(|(_, batch, members)| (batch, members)).collect()
 }
 
+/// Index links by the related key. A row may belong to several parents, or to one parent more than once.
+pub(super) struct PivotRows {
+    by_related: HashMap<KeyValue, Vec<Row>>,
+}
+
+impl PivotRows {
+    pub(super) async fn load(
+        source: &dyn DataSource,
+        pivot: &Pivot,
+        parents: Condition,
+        related_key: &str,
+        query: &mut QuerySpec,
+    ) -> Result<Self, Error> {
+        let mut links = QuerySpec::table(pivot.table.clone());
+        links.filter(parents);
+        if let Some((column, value)) = &pivot.morph {
+            links.filter(Condition::eq(column.clone(), value.clone()));
+        }
+        // A through table may soft delete; pivot tables never do.
+        links.trashed = query.trashed;
+        let mut by_related: HashMap<KeyValue, Vec<Row>> = HashMap::new();
+        let mut keys = Vec::new();
+        for row in source.select(links).await? {
+            if let Some(value) = row.get(&pivot.related_pivot_key)
+                && let Some(key) = KeyValue::from_json(value)
+            {
+                by_related
+                    .entry(key)
+                    .or_insert_with(|| {
+                        keys.push(value.clone());
+                        Vec::new()
+                    })
+                    .push(row);
+            }
+        }
+        query.filter(Condition::is_in(related_key.to_owned(), keys));
+        Ok(Self { by_related })
+    }
+
+    // Iterate in query order, never in hash order.
+    pub(super) fn matches<'a>(
+        &'a self,
+        rows: &'a [Row],
+        related_key: &'a str,
+    ) -> impl Iterator<Item = (&'a Row, &'a Row)> + 'a {
+        rows.iter().flat_map(move |row| {
+            let links = row
+                .get(related_key)
+                .and_then(KeyValue::from_json)
+                .and_then(|key| self.by_related.get(&key));
+            links.into_iter().flatten().map(move |link| (row, link))
+        })
+    }
+
+    pub(super) fn attach((row, link): (&Row, &Row)) -> Row {
+        let mut item = row.clone();
+        item.insert("pivot".to_owned(), Json::Object(link.clone()));
+        item
+    }
+}
+
 /// The related rows for each parent value: one query, or two with a pivot table.
 pub(crate) async fn load_related(
     source: &dyn DataSource,
@@ -153,43 +214,13 @@ pub(crate) async fn load_related(
             }
         }
         Some(pivot) => {
-            let mut pivot_query = QuerySpec::table(pivot.table.clone());
-            pivot_query.filter(Condition::is_in(pivot.foreign_pivot_key.clone(), parent_values));
-            if let Some((column, value)) = &pivot.morph {
-                pivot_query.filter(Condition::eq(column.clone(), value.clone()));
-            }
-            // A through table may soft delete; pivot tables never do.
-            pivot_query.trashed = query.trashed;
-            let pivot_rows = source.select(pivot_query).await?;
-
-            let related_values: Vec<Json> = pivot_rows
-                .iter()
-                .filter_map(|row| row.get(&pivot.related_pivot_key).cloned())
-                .collect();
-
             let mut spec = query.clone();
-            spec.filter(Condition::is_in(relation.foreign.clone(), related_values));
-            let related = source.select(spec).await?;
-
-            // Keep the related query's order for every parent.
-            for row in &related {
-                let Some(related_key) = row.get(&relation.foreign).and_then(KeyValue::from_json) else {
-                    continue;
-                };
-
-                for pivot_row in &pivot_rows {
-                    let matches = pivot_row
-                        .get(&pivot.related_pivot_key)
-                        .and_then(KeyValue::from_json)
-                        .is_some_and(|key| key == related_key);
-
-                    if matches
-                        && let Some(parent) = pivot_row.get(&pivot.foreign_pivot_key).and_then(KeyValue::from_json)
-                    {
-                        let mut with_pivot = row.clone();
-                        with_pivot.insert("pivot".to_owned(), Json::Object(pivot_row.clone()));
-                        out.entry(parent).or_default().push(with_pivot);
-                    }
+            let parents = Condition::is_in(pivot.foreign_pivot_key.clone(), parent_values);
+            let links = PivotRows::load(source, pivot, parents, &relation.foreign, &mut spec).await?;
+            let rows = source.select(spec).await?;
+            for (row, link) in links.matches(&rows, &relation.foreign) {
+                if let Some(parent) = link.get(&pivot.foreign_pivot_key).and_then(KeyValue::from_json) {
+                    out.entry(parent).or_default().push(PivotRows::attach((row, link)));
                 }
             }
         }

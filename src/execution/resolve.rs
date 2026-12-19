@@ -8,7 +8,7 @@ use base64::Engine as _;
 use serde_json::{Map, Value as Json, json};
 
 use super::args::{BuilderArgs, builder_args, collect_rules, finalize, inject, prepare, transform};
-use super::loader::{AggregateBatch, AggregateKey, Batch, BatchLoader, KeyValue, RelationKey, load_related};
+use super::loader::{AggregateBatch, AggregateKey, Batch, BatchLoader, KeyValue, PivotRows, RelationKey, load_related};
 use super::plan::{FieldPlan, ModelRef, MorphTo, Relation, Resolver};
 use super::value::Enums;
 use crate::datasource::{Context, Mutation, MutationOutput, Row};
@@ -817,19 +817,39 @@ async fn relation_field(
                 }
             }
             Some(pivot) => {
-                let mut pivot_query = QuerySpec::table(pivot.table.clone());
-                pivot_query.filter(Condition::eq(pivot.foreign_pivot_key.clone(), value.to_json()));
-                if let Some((column, morph)) = &pivot.morph {
-                    pivot_query.filter(Condition::eq(column.clone(), morph.clone()));
-                }
-                let related: Vec<Json> = context
-                    .source()
-                    .select(pivot_query)
-                    .await?
-                    .into_iter()
-                    .filter_map(|row| row.get(&pivot.related_pivot_key).cloned())
-                    .collect();
-                spec.filter(Condition::is_in(relation.foreign.clone(), related));
+                let parents = Condition::eq(pivot.foreign_pivot_key.clone(), value.to_json());
+                let links =
+                    PivotRows::load(context.source().as_ref(), pivot, parents, &relation.foreign, &mut spec).await?;
+                let (rows, total) = if links.has_multiple_links() {
+                    // SQL IN collapses repeated links. Count and page memberships before cloning their rows.
+                    let (first, page) = page_args(pagination, final_args)?;
+                    let offset = (page - 1).saturating_mul(first);
+                    let simple = pagination.kind == PaginationKind::Simple;
+                    let size = first + u64::from(simple);
+                    if simple {
+                        spec.limit = Some(offset.saturating_add(size));
+                    }
+                    let related = context.source().select(spec).await?;
+                    let mut total = 0;
+                    let mut rows = Vec::new();
+                    for pair in links.matches(&related, &relation.foreign) {
+                        if total >= offset && total - offset < size {
+                            rows.push(PivotRows::attach(pair));
+                        }
+                        total += 1;
+                        if simple && rows.len() as u64 == size {
+                            break;
+                        }
+                    }
+                    (rows, total)
+                } else {
+                    let (rows, total) = fetch_page(context, spec, pagination, final_args).await?;
+                    (
+                        links.matches(&rows, &relation.foreign).map(PivotRows::attach).collect(),
+                        total,
+                    )
+                };
+                return paginate_rows(context, rows, total, pagination, final_args);
             }
         }
 
@@ -979,6 +999,16 @@ fn page_args(pagination: &Pagination, args: &Row) -> Result<(u64, u64)> {
 }
 
 async fn paginate(context: &Context, spec: QuerySpec, pagination: &Pagination, args: &Row) -> Result<Json> {
+    let (rows, total) = fetch_page(context, spec, pagination, args).await?;
+    paginate_rows(context, rows, total, pagination, args)
+}
+
+async fn fetch_page(
+    context: &Context,
+    spec: QuerySpec,
+    pagination: &Pagination,
+    args: &Row,
+) -> Result<(Vec<Row>, u64)> {
     let (first, page) = page_args(pagination, args)?;
     let source = context.source();
     let offset = (page - 1).saturating_mul(first);
@@ -1016,7 +1046,7 @@ async fn paginate(context: &Context, spec: QuerySpec, pagination: &Pagination, a
         source.select(page_spec).await?
     };
 
-    paginate_rows(context, rows, total, pagination, args)
+    Ok((rows, total))
 }
 
 fn paginate_rows(

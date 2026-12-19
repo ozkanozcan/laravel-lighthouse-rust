@@ -167,6 +167,10 @@ impl PivotRows {
         Ok(Self { by_related })
     }
 
+    pub(super) fn has_multiple_links(&self) -> bool {
+        self.by_related.values().any(|links| links.len() > 1)
+    }
+
     // Iterate in query order, never in hash order.
     pub(super) fn matches<'a>(
         &'a self,

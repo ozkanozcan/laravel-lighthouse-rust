@@ -97,6 +97,121 @@ async fn paginated_relations_and_relation_counts() {
 }
 
 #[laravel::test]
+async fn paginated_belongs_to_many_keeps_each_parents_pivot() {
+    let lighthouse = common::lighthouse().schema_sdl(
+        r#"
+        type Query { users: [User!]! @all @orderBy(column: "id") }
+        type User {
+            roles: [Role!]! @belongsToMany @orderBy(column: "id")
+            paged: [Role!]! @belongsToMany(relation: "roles", type: PAGINATOR) @orderBy(column: "id")
+            simple: [Role!]! @belongsToMany(relation: "roles", type: SIMPLE) @orderBy(column: "id")
+            connection: [Role!]! @belongsToMany(relation: "roles", type: CONNECTION) @orderBy(column: "id")
+        }
+        type Role { id: ID! pivot: Membership }
+        type Membership { label: String! }
+        "#,
+    );
+    let app = common::app_from(common::configure_with(
+        laravel_lighthouse::LighthouseServiceProvider::new(lighthouse).model::<common::User>(),
+    ))
+    .await;
+    app.scope(async || {
+        let db = db::default_connection()?;
+        db.query("ALTER TABLE role_user ADD COLUMN label TEXT")
+            .statement()
+            .await?;
+        db.query("UPDATE role_user SET label = 'link-' || user_id || '-' || role_id")
+            .statement()
+            .await?;
+        Ok::<_, laravel::Error>(())
+    })
+    .await
+    .unwrap();
+
+    let response = app
+        .graphql(
+            "{
+            users {
+                roles { id pivot { label } }
+                paged(first: 1) { data { id pivot { label } } paginatorInfo { total } }
+                second: paged(first: 1, page: 2) { data { id pivot { label } } }
+                simple(first: 1) { data { id pivot { label } } paginatorInfo { hasMorePages } }
+                connection(first: 1) { edges { node { id pivot { label } } } }
+            }
+        }",
+        )
+        .await;
+    response.assert_graphql_ok();
+    let body = response.json();
+    let users = &body["data"]["users"];
+    // Both users have role 2, but the membership is different.
+    let shared = json!({"id":"2", "pivot":{"label":"link-1-2"}});
+    assert_eq!(users[0]["roles"][1], shared);
+    assert_eq!(users[0]["second"]["data"], json!([shared]));
+    assert_eq!(users[0]["paged"]["paginatorInfo"]["total"], 2);
+    assert_eq!(users[0]["simple"]["paginatorInfo"]["hasMorePages"], true);
+    for (i, label) in [(0, "link-1-1"), (1, "link-2-2")] {
+        let first = &users[i]["roles"][0];
+        assert_eq!(first["pivot"]["label"], label);
+        assert_eq!(&users[i]["paged"]["data"][0], first);
+        assert_eq!(&users[i]["simple"]["data"][0], first);
+        assert_eq!(&users[i]["connection"]["edges"][0]["node"], first);
+    }
+    assert_eq!(users[2]["paged"]["data"], json!([]));
+}
+
+#[laravel::test]
+async fn repeated_pivot_links_count_as_separate_memberships() {
+    let lighthouse = common::lighthouse().schema_sdl(
+        r#"
+        type Query { user(id: ID! @eq): User @find }
+        type User {
+            roles: [Role!]! @belongsToMany(type: PAGINATOR, table: "memberships",
+                foreignPivotKey: "member", relatedPivotKey: "role", relatedKey: "name")
+        }
+        type Role { name: String! pivot: Membership! }
+        type Membership { label: String! }
+        "#,
+    );
+    let app = common::app_from(common::configure_with(
+        laravel_lighthouse::LighthouseServiceProvider::new(lighthouse).model::<common::User>(),
+    ))
+    .await;
+    app.scope(async || {
+        let db = db::default_connection()?;
+        db.query("CREATE TABLE memberships (member INTEGER, role TEXT, label TEXT)")
+            .statement()
+            .await?;
+        db.query("INSERT INTO memberships VALUES (1, 'editor', 'a'), (1, 'editor', 'b'), (1, 'absent', 'c')")
+            .statement()
+            .await?;
+        Ok::<_, laravel::Error>(())
+    })
+    .await
+    .unwrap();
+
+    let response = app
+        .graphql(
+            "{ user(id: 1) {
+            first: roles(first: 1) { data { pivot { label } } paginatorInfo { total } }
+            next: roles(first: 1, page: 2) { data { pivot { label } } }
+        } }",
+        )
+        .await;
+    response
+        .assert_graphql_ok()
+        .assert_json_path("data.user.first.paginatorInfo.total", 2);
+    let body = response.json();
+    let mut labels = ["first", "next"].map(|page| {
+        let data = body["data"]["user"][page]["data"].as_array().unwrap();
+        assert_eq!(data.len(), 1);
+        data[0]["pivot"]["label"].as_str().unwrap()
+    });
+    labels.sort_unstable();
+    assert_eq!(labels, ["a", "b"]);
+}
+
+#[laravel::test]
 async fn relations_are_batched_instead_of_one_query_per_parent() {
     let app = common::app().await;
     let queries = Arc::new(AtomicUsize::new(0));

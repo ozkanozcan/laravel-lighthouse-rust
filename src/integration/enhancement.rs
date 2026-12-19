@@ -12,13 +12,22 @@ fn invalid() -> Error {
 }
 
 fn validate(previous: &QuerySpec, next: &QuerySpec, columns: &[String]) -> Result<()> {
-    if next.table != previous.table
-        || next.trashed != Trashed::Without
-        || next.limit.is_some()
-        || next.offset.is_some()
-        || !next.orders.is_empty()
-        || !next.conditions.starts_with(&previous.conditions)
-        || next.conditions.iter().any(|condition| {
+    // Every field is named here, so a field added to `QuerySpec` later fails to compile until it is checked.
+    let QuerySpec {
+        table,
+        conditions,
+        orders,
+        limit,
+        offset,
+        trashed,
+    } = next;
+    if *table != previous.table
+        || *trashed != Trashed::Without
+        || limit.is_some()
+        || offset.is_some()
+        || !orders.is_empty()
+        || !conditions.starts_with(&previous.conditions)
+        || conditions.iter().any(|condition| {
             !matches!(condition,
             Condition::Compare { column, part: None, .. } if columns.contains(column))
         })

@@ -49,7 +49,7 @@ pub(crate) async fn run(shared: &Shared, plan: &FieldPlan, call: Call<'_>) -> Re
     {
         return Ok(call
             .root
-            .and_then(|root| root.get(attribute))
+            .and_then(|root| path_value(root, attribute))
             .cloned()
             .unwrap_or(Json::Null));
     }
@@ -470,7 +470,10 @@ async fn resolve(
     let model = &plan.model;
 
     match &plan.resolver {
-        Resolver::Attribute(attribute) => Ok(root.and_then(|root| root.get(attribute)).cloned().unwrap_or(Json::Null)),
+        Resolver::Attribute(attribute) => Ok(root
+            .and_then(|root| path_value(root, attribute))
+            .cloned()
+            .unwrap_or(Json::Null)),
         Resolver::Method(name) => {
             let lighthouse = &shared.lighthouse;
             let method = lighthouse

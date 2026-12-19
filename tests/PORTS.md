@@ -50,6 +50,20 @@ cover directive/config defaults and limits, null fallback, negative amounts and 
 scope on data and totals. These are Rust controls, not PHP ports or full PHP parity; `first: 0` is not
 covered by this durable test. See [NOTICE](../NOTICE) for the preserved upstream copyright and MIT license.
 
+## Native output rename characterization (not PHP ports)
+
+Implementation references consulted, not executed: nuwave/lighthouse v6.77.1
+[`RenameDirective::resolveField`](https://github.com/nuwave/lighthouse/blob/66fcd2d85abd64891ffed227ab884c2ce174ed7f/src/Schema/Directives/RenameDirective.php)
+and Laravel [`data_get`](https://github.com/laravel/framework/blob/7129f8a374a0fa604800440050edb827a3d9113e/src/Illuminate/Collections/helpers.php).
+No PHP code was copied. These native GraphQL HTTP tests are not upstream test ports or full `data_get` parity:
+
+- `queries.rs::rename_reads_nested_object_instead_of_dotted_literal_key`: nested value wins a literal-key collision.
+- `queries.rs::rename_reads_nested_object_through_field_middleware`: the same lookup through observed middleware.
+- `queries.rs::rename_object_path_controls_with_and_without_middleware`: deeper paths, missing/literal-only keys,
+  null/scalar intermediates and null leaves, plus ordinary renaming and a response alias on both paths.
+
+Traversal is JSON object-only; array indexing and PHP special path tokens are outside this contract.
+
 ## Native handler characterization (not PHP ports)
 
 - `core.rs::where_conditions_rejects_unknown_handler_at_schema_build`,

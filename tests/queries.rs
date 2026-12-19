@@ -46,6 +46,155 @@ async fn find_with_eq_and_rename_method_and_datetime() {
 }
 
 #[laravel::test]
+async fn rename_reads_nested_object_instead_of_dotted_literal_key() {
+    let lighthouse = common::lighthouse()
+        .schema_sdl(
+            r#"
+            type Query { payload: Payload! @field(resolver: "Payload") }
+            type Payload { basis: String @rename(attribute: "response_metadata.payment_basis") }
+            "#,
+        )
+        .resolver("Payload", |_| async {
+            Ok(json!({
+                "response_metadata": { "payment_basis": "nested" },
+                "response_metadata.payment_basis": "literal"
+            }))
+        });
+    let provider = laravel_lighthouse::LighthouseServiceProvider::new(lighthouse);
+    let app = common::app_from(common::configure_with(provider)).await;
+
+    app.graphql("{ payload { basis } }")
+        .await
+        .assert_graphql_ok()
+        .assert_json_path("data.payload.basis", "nested");
+}
+
+#[laravel::test]
+async fn rename_reads_nested_object_through_field_middleware() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let observed = Arc::clone(&calls);
+    let lighthouse = common::lighthouse()
+        .schema_sdl(
+            r#"
+            type Query { payload: Payload! @field(resolver: "Payload") }
+            type Payload { basis: String @rename(attribute: "response_metadata.payment_basis") }
+            "#,
+        )
+        .resolver("Payload", |_| async {
+            Ok(json!({
+                "response_metadata": { "payment_basis": "nested" },
+                "response_metadata.payment_basis": "literal"
+            }))
+        })
+        .field_middleware(move |info, next| {
+            let observed = Arc::clone(&observed);
+            Box::pin(async move {
+                if info.parent_type() == "Payload" && info.field_name() == "basis" {
+                    observed.fetch_add(1, Ordering::SeqCst);
+                }
+                next.run(info).await
+            })
+        });
+    let provider = laravel_lighthouse::LighthouseServiceProvider::new(lighthouse);
+    let app = common::app_from(common::configure_with(provider)).await;
+
+    let response = app.graphql("{ payload { basis } }").await;
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    response
+        .assert_graphql_ok()
+        .assert_json_path("data.payload.basis", "nested");
+}
+
+#[laravel::test]
+async fn rename_object_path_controls_with_and_without_middleware() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let cases = [
+        (
+            json!({"meta": {"value": "nested", "deep": {"value": "deeper"}}}),
+            Some("nested"),
+            Some("deeper"),
+        ),
+        (
+            json!({"meta": {"value": "nested"}, "meta.value": "literal"}),
+            Some("nested"),
+            None,
+        ),
+        (
+            json!({"meta.value": "literal", "meta.deep.value": "literal"}),
+            None,
+            None,
+        ),
+        (json!({}), None, None),
+        (
+            json!({"meta": {"value": null, "deep": {"value": null}}, "meta.value": "literal"}),
+            None,
+            None,
+        ),
+        (json!({"meta": null, "meta.value": "literal"}), None, None),
+        (json!({"meta": "scalar", "meta.value": "literal"}), None, None),
+        (
+            json!({"meta": {"deep": "scalar"}, "meta.deep.value": "literal"}),
+            None,
+            None,
+        ),
+    ];
+    let mut parents = Vec::new();
+    let mut expected = Vec::new();
+    for (mut parent, basis, deeper) in cases {
+        parent["name"] = json!("direct");
+        parents.push(parent);
+        expected.push(json!({"basis": basis, "deeper": deeper, "aliased": "direct"}));
+    }
+
+    for middleware in [false, true] {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let data = json!(parents);
+        let mut lighthouse = common::lighthouse()
+            .schema_sdl(
+                r#"
+                type Query { payloads: [Payload!]! @field(resolver: "Payloads") }
+                type Payload {
+                    basis: String @rename(attribute: "meta.value")
+                    deeper: String @rename(attribute: "meta.deep.value")
+                    direct: String @rename(attribute: "name")
+                }
+                "#,
+            )
+            .resolver("Payloads", move |_| {
+                let data = data.clone();
+                async move { Ok(data) }
+            });
+        if middleware {
+            let observed = Arc::clone(&calls);
+            lighthouse = lighthouse.field_middleware(move |info, next| {
+                let observed = Arc::clone(&observed);
+                Box::pin(async move {
+                    if info.parent_type() == "Payload" {
+                        observed.fetch_add(1, Ordering::SeqCst);
+                    }
+                    next.run(info).await
+                })
+            });
+        }
+        let provider = laravel_lighthouse::LighthouseServiceProvider::new(lighthouse);
+        let app = common::app_from(common::configure_with(provider)).await;
+        let response = app.graphql("{ payloads { basis deeper aliased: direct } }").await;
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            if middleware { parents.len() * 3 } else { 0 }
+        );
+        response
+            .assert_graphql_ok()
+            .assert_json_path("data.payloads", json!(expected));
+    }
+}
+
+#[laravel::test]
 async fn rules_on_find_arguments_like_the_default_schema() {
     let app = common::app().await;
 

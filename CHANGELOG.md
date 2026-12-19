@@ -11,6 +11,13 @@ All notable changes to this project are documented here. The format follows
 - Opt in to Laravel model hooks and events for create, update, upsert and delete mutations with
   `LighthouseServiceProvider::model_with_hooks` ([#18](https://github.com/ozkanozcan/laravel-lighthouse-rust/issues/18)).
 
+### Changed
+
+- Breaking: a dotted `@rename` attribute on an output field is now a path into nested objects, as in PHP
+  Lighthouse: `@rename(attribute: "meta.value")` reads `value` inside `meta`. Before, it looked for one key named
+  `meta.value`. A schema that relied on that reads the key with `@method` or a `@field` resolver instead.
+  Attributes without a dot and `@rename` on arguments are unchanged. Array indexes and `*` are not supported.
+
 ## [0.7.0] - 2026-12-19
 
 ### Added

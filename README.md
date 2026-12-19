@@ -171,6 +171,21 @@ the pivot `role_user`. Register a model with `.model::<M>()` to use its table an
 `@model(table: "...")`. Relation directives also take `foreignKey`, `ownerKey`, `localKey`, `table`,
 `foreignPivotKey` and `relatedPivotKey` for other layouts.
 
+### Output attribute paths
+
+A dotted `@rename` attribute is a path into nested objects, as in PHP Lighthouse:
+`basis: String @rename(attribute: "response_metadata.payment_basis")` reads `payment_basis` inside
+`response_metadata`. The field is null when a key on the path is missing or is not an object. Array indexes
+and `*` are not supported. A key that has a dot in its own name is no longer matched; read it with `@method`:
+
+```rust
+use laravel_lighthouse::Lighthouse;
+
+let lighthouse = Lighthouse::new().method("Payload", "literalBasis", |row, _| {
+    Ok(row.get("response_metadata.payment_basis").cloned().unwrap_or(serde_json::Value::Null))
+});
+```
+
 ## Rust code that directives call
 
 Lighthouse points directives at PHP classes. Here you register Rust functions by name on `Lighthouse`:
@@ -518,6 +533,11 @@ header. `@node` adds the Relay `Node` interface and `Query.node(id:)`, and `@glo
 - Records are JSON rows from the query builder (see [model hooks](#model-hooks-for-mutations) for opt-in writes); relations follow Eloquent's key conventions (or directive arguments)
   instead of model relation methods. `@count(relation:)`, `@aggregate(relation:)`, `@with`, `@withCount`,
   `@lazyLoad`, `@whereAuth`, `HAS` conditions and nested mutations name a relation field of the type.
+- `@create`, `@update`, `@upsert`, `@delete` and the nested mutations write through the query builder, so they do
+  not run the hooks of a registered model (`creating`, `deleting` and the others). `.model::<M>()` takes only the
+  table, key and timestamp columns from the model. A mutation that needs the hooks calls the model in a `@field`
+  resolver, as in `createNote(title: String!): Note! @field(resolver: "CreateNote")` with
+  `.resolver("CreateNote", |info| async move { ... Note::create().title(title).await ... })`.
 - `@hasOneThrough` and `@hasManyThrough` need the `through` model; irregular morph names need `morphName`.
 - `@find` needs at least one argument with a query directive (`@eq`, `@whereKey`, ...).
 - Paginated relations run one query per parent; plain relations are batched.

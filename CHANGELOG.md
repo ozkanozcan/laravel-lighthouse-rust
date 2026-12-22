@@ -4,7 +4,7 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project follows
 [Semantic Versioning](https://semver.org/) (0.x releases may change the API between minor versions).
 
-## [Unreleased]
+## [0.13.0] - 2026-12-22
 
 ### Fixed
 
@@ -12,8 +12,12 @@ All notable changes to this project are documented here. The format follows
 - Treat a single value passed to any list argument or input field as a one-item list, except in arguments with a
   custom `handler:`. Before, `@in` and `@notIn` ignored such a value and `@rules` on list items did not check it.
 - **Breaking:** a failed non-null field now nulls its nearest nullable parent, or `data` if there is none, and its
-  error has a `path`. A nullable field or list item whose value is rejected (for example an invalid `DateTimeTz`) is now `null`;
-  before, the response left out the failed field.
+  error has a `path`. A nullable field or list item whose value is rejected (for example an invalid `DateTimeTz`) is
+  now `null`; before, the response left out the failed field.
+
+### Thanks
+
+- [@paulfbusch](https://github.com/paulfbusch) for the `HAS` filter fix with null keys ([#49](https://github.com/ozkanozcan/laravel-lighthouse-rust/pull/49)).
 
 ## [0.12.0] - 2026-12-22
 

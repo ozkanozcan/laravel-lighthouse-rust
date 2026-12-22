@@ -4,7 +4,7 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project follows
 [Semantic Versioning](https://semver.org/) (0.x releases may change the API between minor versions).
 
-## [Unreleased]
+## [0.12.0] - 2026-12-22
 
 ### Added
 
@@ -26,6 +26,13 @@ All notable changes to this project are documented here. The format follows
 - Treat a single object passed where `@orderBy`, `@whereConditions` or `@whereHasConditions` declares a list as a
   one-item list. Before, native queries silently ignored such a filter or order and returned unfiltered rows.
   Validators and resolvers now receive the list form.
+
+### Thanks
+
+- [@paulfbusch](https://github.com/paulfbusch) for `Context::with_source` and the nullable field error fix
+  ([#53](https://github.com/ozkanozcan/laravel-lighthouse-rust/pull/53), [#51](https://github.com/ozkanozcan/laravel-lighthouse-rust/pull/51)).
+- [@AKurmaleev](https://github.com/AKurmaleev) for the single-object list fix, the blank order column check and
+  the fingerprinted cache keys ([#48](https://github.com/ozkanozcan/laravel-lighthouse-rust/pull/48), [#50](https://github.com/ozkanozcan/laravel-lighthouse-rust/pull/50), [#52](https://github.com/ozkanozcan/laravel-lighthouse-rust/pull/52)).
 
 ## [0.11.0] - 2026-12-21
 

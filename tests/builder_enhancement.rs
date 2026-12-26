@@ -3,6 +3,7 @@
 
 mod common;
 
+use common::query_event_counter as enhancement_read_counter;
 use laravel::testing::prelude::*;
 use laravel_lighthouse::{AssertsGraphQL, MakesGraphQLRequests};
 use serde_json::Value;
@@ -1262,27 +1263,6 @@ async fn enhancement_rebinding_requires_fresh_canonical_provenance() {
         .assert_ok()
         .assert_graphql_error_message("Internal server error");
     assert_eq!(entered.load(Ordering::SeqCst), 1);
-}
-
-async fn enhancement_read_counter(
-    app: &laravel::foundation::Application,
-) -> std::sync::Arc<std::sync::atomic::AtomicUsize> {
-    use std::sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    };
-    app.graphql("{ __typename }").await.assert_graphql_ok();
-    let reads = Arc::new(AtomicUsize::new(0));
-    let observed = Arc::clone(&reads);
-    app.scope(async || {
-        laravel::db::listen(move |_| {
-            observed.fetch_add(1, Ordering::SeqCst);
-        });
-        Ok::<_, laravel::Error>(())
-    })
-    .await
-    .unwrap();
-    reads
 }
 
 #[laravel::test]

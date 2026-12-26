@@ -4,7 +4,17 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project follows
 [Semantic Versioning](https://semver.org/) (0.x releases may change the API between minor versions).
 
-## [Unreleased]
+## [0.15.1] - 2026-12-26
+
+### Fixed
+
+- `@forceDelete` keeps `@trashed` values set in `@spread` object defaults, including nested defaults and
+  omitted variables. With `options: Visibility = {trashed: ONLY} @spread`, omitting the input variable could
+  permanently delete active rows.
+- On `@delete`, `@restore` and `@forceDelete` without `@whereKey`, defaults of conditions and limits only narrow
+  the rows that the client's own arguments select. This differs from PHP Lighthouse in two cases: a mutation called
+  without a filter changes nothing even if a default could select rows, and a default filter no longer replaces a
+  plain ID argument. A plain ID also restricts a mutation with `@whereAuth`, which used to ignore it.
 
 ### Added
 
@@ -21,8 +31,9 @@ All notable changes to this project are documented here. The format follows
 ### Thanks
 
 - [@paulfbusch](https://github.com/paulfbusch) for the request and response conversions
-  ([#102](https://github.com/ozkanozcan/laravel-lighthouse-rust/pull/102)) and the lighter `execute_json`
-  ([#101](https://github.com/ozkanozcan/laravel-lighthouse-rust/pull/101)).
+  ([#102](https://github.com/ozkanozcan/laravel-lighthouse-rust/pull/102)), the lighter `execute_json`
+  ([#101](https://github.com/ozkanozcan/laravel-lighthouse-rust/pull/101)), and the `@forceDelete` visibility defaults
+  ([#103](https://github.com/ozkanozcan/laravel-lighthouse-rust/pull/103)).
 - [@AKurmaleev](https://github.com/AKurmaleev) for the subscription admission tests
   ([#99](https://github.com/ozkanozcan/laravel-lighthouse-rust/pull/99)).
 

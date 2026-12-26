@@ -124,9 +124,10 @@ pub(crate) async fn run(shared: &Shared, plan: &FieldPlan, call: Call<'_>) -> Re
     let document = &shared.document;
     let mut args = call.args;
     let mut spread_defaults = None;
-    if plan.has_where_key {
-        let parent = plan.is_delete_or_restore().then_some(plan.model_type.as_str());
-        super::args::coerce_filters(document, &plan.field.args, &mut args, parent, &mut Vec::new(), None)?;
+    // Without @whereKey, a delete or restore must know which arguments the client sent.
+    let mut sent_args = (plan.is_delete_or_restore() && !plan.has_where_key).then(|| args.clone());
+    if plan.has_where_key || sent_args.is_some() {
+        super::args::coerce_model_filters(document, plan, &mut args)?;
     } else if plan.coerce_spread {
         spread_defaults = Some(super::args::SpreadDefaults::apply(
             document,
@@ -134,9 +135,6 @@ pub(crate) async fn run(shared: &Shared, plan: &FieldPlan, call: Call<'_>) -> Re
             &mut args,
             call.omitted,
         )?);
-    }
-    if matches!(plan.resolver, Resolver::ForceDelete) {
-        super::args::spread_trashed_defaults(document, &plan.field.args, &mut args, 0);
     }
     if let Some(sent) = &call.sent {
         super::input::parse(shared, &plan.field.args, &mut args, sent)?;
@@ -172,6 +170,14 @@ pub(crate) async fn run(shared: &Shared, plan: &FieldPlan, call: Call<'_>) -> Re
     inject(document, plan, &mut args, context, spread_defaults);
 
     let mut builder = builder_args(document, plan, &args)?;
+    let mut selection = None;
+    if let Some(sent) = &mut sent_args {
+        // An injected value selects rows like a sent one.
+        inject(document, plan, sent, context, None);
+        let mut split = super::args::Selection::new(document, plan, &args, sent);
+        let own = split.builder(document, plan)?;
+        selection = Some((split, std::mem::replace(&mut builder, own)));
+    }
     for binding in &plan.argument_builders {
         if let Some(value) = args.get(&binding.name) {
             builder.custom_values.insert(binding.name.clone(), value.clone());
@@ -197,24 +203,14 @@ pub(crate) async fn run(shared: &Shared, plan: &FieldPlan, call: Call<'_>) -> Re
             1,
         )?);
     }
-    let (final_args, nested) = if plan.is_mutation() {
+    let (mut final_args, nested) = if plan.is_mutation() {
         super::nested::split(shared, &plan.model_type, &plan.field.args, args)?
     } else {
         (finalize(document, &plan.field.args, args), Vec::new())
     };
 
-    // A visibility filter must not become the implicit key when the caller omits an optional ID.
-    if plan.is_delete_or_restore() && !plan.has_where_key && builder.is_empty() {
-        let key = final_args.iter().next().and_then(|(name, value)| {
-            let visibility = matches!(plan.resolver, Resolver::ForceDelete)
-                && plan
-                    .field
-                    .args
-                    .iter()
-                    .any(|arg| arg.has_directive("trashed") && super::args::final_name(arg) == name);
-            (!visibility).then_some(value)
-        });
-        builder.where_key(key.unwrap_or(&Json::Null));
+    if let Some((selection, full)) = selection {
+        selection.finish(document, plan, full, &mut final_args, &mut builder);
     }
 
     let prepared = Prepared::new(shared, plan, builder, final_args);
@@ -515,11 +511,7 @@ async fn model_query(
         .chain(builder.scopes.iter().cloned());
 
     for (name, value) in scopes {
-        let scope = lighthouse
-            .scopes
-            .get(&(model.name.clone(), name.clone()))
-            .ok_or_else(|| Error::internal(format!("no scope [{name}] is registered for [{}]", model.name)))?;
-        scope(&mut spec, &value);
+        apply_scope(lighthouse, model, &mut spec, &name, &value)?;
     }
 
     if let Some(name) = &plan.builder
@@ -528,14 +520,7 @@ async fn model_query(
         custom(&mut spec, final_args);
     }
 
-    for terms in &builder.searches {
-        let search = lighthouse
-            .searches
-            .get(&model.name)
-            .ok_or_else(|| Error::internal(format!("no search is registered for [{}]", model.name)))?;
-        let keys = search(terms.clone()).await?;
-        spec.filter(Condition::is_in(model.key.clone(), keys));
-    }
+    apply_searches(lighthouse, model, &mut spec, &builder.searches).await?;
 
     let field_builders = if with_field_orders_and_builders {
         plan.field_builders.as_slice()
@@ -543,11 +528,7 @@ async fn model_query(
         &[]
     };
     for (method, value) in field_builders.iter().chain(&builder.builder_methods) {
-        let apply = lighthouse
-            .builder_methods
-            .get(method)
-            .ok_or_else(|| Error::internal(format!("no builder method [{method}] is registered")))?;
-        apply(&mut spec, value);
+        apply_builder_method(lighthouse, &mut spec, method, value)?;
     }
 
     for binding in &plan.argument_builders {
@@ -570,21 +551,7 @@ async fn model_query(
     } else {
         model.name.as_str()
     };
-    for conditions in &builder.where_conditions {
-        match conditions {
-            super::args::WhereConditions::Handler { value, name } => {
-                let apply = lighthouse
-                    .builder_methods
-                    .get(name)
-                    .ok_or_else(|| Error::internal(format!("no builder method [{name}] is registered")))?;
-                apply(&mut spec, value);
-            }
-            super::args::WhereConditions::BuiltIn { value, relation } => {
-                let condition = super::conditions::where_conditions(shared, model_type, value, relation.as_deref())?;
-                spec.filter(condition);
-            }
-        }
-    }
+    apply_where_conditions(shared, model_type, &mut spec, &builder.where_conditions)?;
 
     // Ordering, limits and global scopes alone must not select rows to modify.
     if plan.is_delete_or_restore() {
@@ -595,6 +562,18 @@ async fn model_query(
             return Err(Error::client("Provide a key for this mutation."));
         }
     }
+    // The client's own arguments have selected the rows. Defaults can only narrow them.
+    if let Some(defaults) = &builder.defaults {
+        spec.conditions.extend(defaults.conditions.iter().cloned());
+        for (name, value) in &defaults.scopes {
+            apply_scope(lighthouse, model, &mut spec, name, value)?;
+        }
+        apply_searches(lighthouse, model, &mut spec, &defaults.searches).await?;
+        for (method, value) in &defaults.builder_methods {
+            apply_builder_method(lighthouse, &mut spec, method, value)?;
+        }
+        apply_where_conditions(shared, model_type, &mut spec, &defaults.where_conditions)?;
+    }
 
     apply_global_scopes(lighthouse, model, &mut spec, builder.trashed, &builder.without_scopes);
     if model.table == plan.model.table {
@@ -602,6 +581,71 @@ async fn model_query(
     }
 
     Ok(spec)
+}
+
+fn apply_scope(
+    lighthouse: &Lighthouse,
+    model: &ModelRef,
+    spec: &mut QuerySpec,
+    name: &str,
+    value: &Json,
+) -> Result<()> {
+    let scope = lighthouse
+        .scopes
+        .get(&(model.name.clone(), name.to_owned()))
+        .ok_or_else(|| Error::internal(format!("no scope [{name}] is registered for [{}]", model.name)))?;
+    scope(spec, value);
+    Ok(())
+}
+
+async fn apply_searches(
+    lighthouse: &Lighthouse,
+    model: &ModelRef,
+    spec: &mut QuerySpec,
+    searches: &[String],
+) -> Result<()> {
+    for terms in searches {
+        let search = lighthouse
+            .searches
+            .get(&model.name)
+            .ok_or_else(|| Error::internal(format!("no search is registered for [{}]", model.name)))?;
+        let keys = search(terms.clone()).await?;
+        spec.filter(Condition::is_in(model.key.clone(), keys));
+    }
+    Ok(())
+}
+
+fn apply_builder_method(lighthouse: &Lighthouse, spec: &mut QuerySpec, method: &str, value: &Json) -> Result<()> {
+    let apply = lighthouse
+        .builder_methods
+        .get(method)
+        .ok_or_else(|| Error::internal(format!("no builder method [{method}] is registered")))?;
+    apply(spec, value);
+    Ok(())
+}
+
+fn apply_where_conditions(
+    shared: &Shared,
+    model_type: &str,
+    spec: &mut QuerySpec,
+    where_conditions: &[super::args::WhereConditions],
+) -> Result<()> {
+    for conditions in where_conditions {
+        match conditions {
+            super::args::WhereConditions::Handler { value, name } => {
+                apply_builder_method(&shared.lighthouse, spec, name, value)?;
+            }
+            super::args::WhereConditions::BuiltIn { value, relation } => {
+                spec.filter(super::conditions::where_conditions(
+                    shared,
+                    model_type,
+                    value,
+                    relation.as_deref(),
+                )?);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Empty condition groups and empty exclusion lists compile to true.

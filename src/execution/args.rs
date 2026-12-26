@@ -10,7 +10,7 @@ use crate::error::{Error, Result};
 use crate::query::{Condition, DatePart, Operator, Order, TextPosition, Trashed};
 use crate::registry::{Lighthouse, ValidatorFn};
 use crate::rules::{FieldRules, RuleSpec, ValueKind};
-use crate::schema::{Directive, Document, HasDirectives, InputValueDef, Kind, Ty};
+use crate::schema::{Directive, Document, HasDirectives, InputValueDef, Kind, Ty, Value};
 
 /// The input fields of an input object type.
 pub(super) fn input_fields<'a>(document: &'a Document, ty: &Ty) -> Option<&'a [InputValueDef]> {
@@ -51,76 +51,235 @@ pub(super) fn overrides_scopes(def: &InputValueDef) -> bool {
     def.has_directive("withoutGlobalScopes") || def.has_directive("trashed")
 }
 
-/// A direct @trashed argument can narrow @forceDelete's default selection of all matching rows.
-pub(super) fn trashed_default(def: &InputValueDef) -> Option<&crate::schema::Value> {
-    def.default.as_ref().filter(|_| {
-        def.has_directive("trashed") && !def.has_directive("withoutGlobalScopes") && !def.has_directive("spread")
+fn is_trashed_filter(def: &InputValueDef) -> bool {
+    def.has_directive("trashed") && !def.has_directive("withoutGlobalScopes") && !def.has_directive("spread")
+}
+
+// A spread object can set @trashed even when the input field has no default of its own.
+fn sets_trashed(document: &Document, fields: &[InputValueDef], value: &Value) -> bool {
+    let Value::Object(object) = value else { return false };
+    fields.iter().any(|field| {
+        let Some(value) = object.get(&field.name) else {
+            return false;
+        };
+        is_trashed_filter(field)
+            || (field.has_directive("spread")
+                && input_fields(document, &field.ty).is_some_and(|nested| sets_trashed(document, nested, value)))
     })
 }
 
-/// Whether a @trashed default can narrow @forceDelete, directly or inside @spread inputs.
-pub(super) fn has_trashed_default(document: &Document, defs: &[InputValueDef]) -> bool {
+/// Whether a default for this argument can set @forceDelete's visibility, directly or inside @spread inputs.
+pub(super) fn force_delete_default(document: &Document, def: &InputValueDef) -> bool {
     fn contains<'a>(
         document: &'a Document,
-        defs: &'a [InputValueDef],
+        def: &'a InputValueDef,
         visited: &mut std::collections::HashSet<&'a str>,
     ) -> bool {
-        defs.iter().any(|def| {
-            trashed_default(def).is_some()
-                || (def.has_directive("spread")
-                    && input_fields(document, &def.ty)
-                        .is_some_and(|fields| visited.insert(def.ty.base()) && contains(document, fields, visited)))
-        })
+        if is_trashed_filter(def) {
+            return def.default.is_some();
+        }
+        def.has_directive("spread")
+            && input_fields(document, &def.ty).is_some_and(|fields| {
+                def.default
+                    .as_ref()
+                    .is_some_and(|default| sets_trashed(document, fields, default))
+                    || (visited.insert(def.ty.base()) && fields.iter().any(|field| contains(document, field, visited)))
+            })
     }
 
-    contains(document, defs, &mut std::collections::HashSet::new())
+    !def.ty.is_list() && contains(document, def, &mut std::collections::HashSet::new())
 }
 
-/// Recursive input types end with the supplied data. This only bounds defaults that nest themselves.
-const SPREAD_DEFAULT_DEPTH: usize = 16;
+#[derive(Clone, Copy)]
+struct MutationFilters<'a> {
+    model_type: &'a str,
+    force_delete: bool,
+    keyed: bool,
+}
 
-/// Give @forceDelete the @trashed defaults declared inside @spread inputs, as GraphQL input coercion would.
-/// An absent input takes its object default first. A null input has no fields, and an explicit value,
-/// null included, is kept. Without this the write falls back to every matching row, trashed ones included.
-pub(super) fn spread_trashed_defaults(document: &Document, defs: &[InputValueDef], args: &mut Row, depth: usize) {
-    for def in defs {
-        if !def.has_directive("spread") || def.ty.is_list() {
-            continue;
+impl MutationFilters<'_> {
+    /// Whether the default of this @trashed argument applies. With @whereKey only @forceDelete uses it.
+    fn keeps_visibility(self, def: &InputValueDef) -> bool {
+        if self.keyed {
+            self.force_delete && is_trashed_filter(def)
+        } else {
+            def.has_directive("trashed")
         }
-        let Some(fields) = input_fields(document, &def.ty) else {
-            continue;
+    }
+}
+
+/// Fill in the defaults of a field that selects rows, before validation and the builder directives run.
+pub(super) fn coerce_model_filters(document: &Document, plan: &FieldPlan, args: &mut Row) -> Result<()> {
+    let mutation = plan.is_delete_or_restore().then_some(MutationFilters {
+        model_type: &plan.model_type,
+        force_delete: matches!(plan.resolver, Resolver::ForceDelete),
+        keyed: plan.has_where_key,
+    });
+    coerce_filters(document, &plan.field.args, args, mutation, &mut Vec::new(), None)
+}
+
+fn is_builder_arg(def: &InputValueDef) -> bool {
+    def.directives()
+        .iter()
+        .any(|directive| ARG_BUILDERS.contains(&directive.name.as_str()))
+}
+
+/// An ordinary value, such as an implicit key. It stays null when its variable is omitted.
+pub(super) fn is_plain_value(def: &InputValueDef) -> bool {
+    !def.has_directive("spread") && !is_builder_arg(def)
+}
+
+/// The arguments of a delete or restore without @whereKey, split by origin. The client's own arguments
+/// select the rows. Defaults may only narrow that selection.
+pub(super) struct Selection {
+    sent: Row,
+    defaults: Row,
+    /// Whether the client sent no filter, so that the first remaining argument is an implicit key.
+    implicit_key: bool,
+}
+
+impl Selection {
+    /// `sent` has the shape of the client's arguments before defaults were added to `args`.
+    pub(super) fn new(document: &Document, plan: &FieldPlan, args: &Row, sent: &Row) -> Self {
+        Self::split(document, &plan.field.args, args, sent)
+    }
+
+    fn split(document: &Document, defs: &[InputValueDef], args: &Row, sent: &Row) -> Self {
+        let mut out = Self {
+            sent: Row::new(),
+            defaults: Row::new(),
+            implicit_key: false,
         };
-        if !args.contains_key(&def.name) {
-            match &def.default {
-                Some(default @ crate::schema::Value::Object(_)) if has_trashed_default(document, fields) => {
-                    args.insert(def.name.clone(), default.to_json());
+        for (name, value) in args {
+            let def = defs.iter().find(|def| &def.name == name);
+            let Some(raw) = sent.get(name) else {
+                out.defaults.insert(name.clone(), value.clone());
+                continue;
+            };
+            let mut own = value.clone();
+            if let Some(def) = def {
+                if def.has_directive("spread")
+                    && let (Json::Object(args), Json::Object(sent)) = (value, raw)
+                    && let Some(fields) = input_fields(document, &def.ty)
+                {
+                    let inner = Self::split(document, fields, args, sent);
+                    out.defaults.insert(name.clone(), Json::Object(inner.defaults));
+                    own = Json::Object(inner.sent);
+                } else if is_builder_arg(def) {
+                    remove_defaults(document, &def.ty, &mut own, raw);
+                    // Where conditions supply their own default operator, and a handler expects the sent shape.
+                    if &own != value
+                        && !def.has_directive("whereConditions")
+                        && !def.has_directive("whereHasConditions")
+                    {
+                        out.defaults.insert(name.clone(), value.clone());
+                    }
                 }
-                _ => continue,
+            }
+            out.sent.insert(name.clone(), own);
+        }
+        out
+    }
+
+    /// The builder of the client's arguments, with the one of the defaults inside.
+    pub(super) fn builder(&mut self, document: &Document, plan: &FieldPlan) -> Result<BuilderArgs> {
+        let mut builder = builder_args(document, plan, &self.sent)?;
+        self.implicit_key = builder.is_empty();
+        builder.defaults = Some(Box::new(builder_args(document, plan, &self.defaults)?));
+        Ok(builder)
+    }
+
+    /// Settle the implicit key from the client's arguments alone, then add the defaults that select no rows.
+    pub(super) fn finish(
+        self,
+        document: &Document,
+        plan: &FieldPlan,
+        full: BuilderArgs,
+        final_args: &mut Row,
+        builder: &mut BuilderArgs,
+    ) {
+        // A default with the same final name must not hide the value that the client sent.
+        for (name, value) in finalize(document, &plan.field.args, self.sent.clone()) {
+            if let Some(slot) = final_args.get_mut(&name) {
+                *slot = value;
             }
         }
-        let Some(Json::Object(row)) = args.get_mut(&def.name) else {
-            continue;
-        };
+        // A limit or an empty filter can leave @whereAuth as the only restriction.
+        // Keep the caller's key in that case, even if a builder argument came first.
+        let where_auth = plan.where_auth.is_some();
+        if self.implicit_key || where_auth {
+            let mut keys = self.sent;
+            keep_key_values(document, &plan.field.args, &mut keys, where_auth);
+            let keys = finalize(document, &plan.field.args, keys);
+            let key = final_args.keys().find_map(|name| keys.get(name));
+            // An absent key leaves @whereAuth in effect. An explicit null matches nothing.
+            if key.is_some() || !where_auth {
+                builder.where_key(key.unwrap_or(&Json::Null));
+            }
+        }
+        if let Some(defaults) = &builder.defaults {
+            builder.limit = builder.limit.into_iter().chain(defaults.limit).min();
+        }
+        builder.trashed = full.trashed;
+        builder.conflicting_trashed_filters = full.conflicting_trashed_filters;
+        builder.orders = full.orders;
+        builder.invalid_orders = full.invalid_orders;
+    }
+}
+
+/// Undo the input field defaults inside a value that the client sent.
+fn remove_defaults(document: &Document, ty: &Ty, value: &mut Json, sent: &Json) {
+    if let Some(item) = ty.item() {
+        if let Json::Array(items) = value {
+            for (index, value) in items.iter_mut().enumerate() {
+                // A single value was wrapped in a list.
+                let sent = sent.as_array().map_or(Some(sent), |sent| sent.get(index));
+                if let Some(sent) = sent {
+                    remove_defaults(document, item, value, sent);
+                }
+            }
+        }
+    } else if let (Json::Object(row), Json::Object(sent)) = (value, sent)
+        && let Some(fields) = input_fields(document, ty)
+    {
+        row.retain(|name, _| sent.contains_key(name));
         for field in fields {
-            if let Some(default) = trashed_default(field)
-                && !row.contains_key(&field.name)
-            {
-                row.insert(field.name.clone(), default.to_json());
+            if let (Some(value), Some(sent)) = (row.get_mut(&field.name), sent.get(&field.name)) {
+                remove_defaults(document, &field.ty, value, sent);
             }
         }
-        if depth < SPREAD_DEFAULT_DEPTH {
-            spread_trashed_defaults(document, fields, row, depth + 1);
+    }
+}
+
+/// Visibility and scope arguments never identify a row, and an ignored filter value must not become a key.
+fn keep_key_values(document: &Document, defs: &[InputValueDef], args: &mut Row, where_auth: bool) {
+    for def in defs {
+        if overrides_scopes(def) || (where_auth && is_builder_arg(def)) {
+            args.remove(&def.name);
+        } else if let Some(value) = args.get_mut(&def.name) {
+            if def.has_directive("spread") {
+                if let Json::Object(row) = value {
+                    keep_key_values(
+                        document,
+                        input_fields(document, &def.ty).unwrap_or_default(),
+                        row,
+                        where_auth,
+                    );
+                }
+            } else if is_builder_arg(def) {
+                *value = Json::Null;
+            }
         }
     }
 }
 
 /// The dynamic schema leaves input field defaults and singleton lists to the resolver.
 /// Coerce them before ID conversion, validation and builder directives run.
-pub(super) fn coerce_filters<'a>(
+fn coerce_filters<'a>(
     document: &'a Document,
     defs: &'a [InputValueDef],
     args: &mut Row,
-    parent: Option<&str>,
+    mutation: Option<MutationFilters<'_>>,
     expanding: &mut Vec<&'a InputValueDef>,
     mut defaults: Option<&mut SpreadDefaults<'a>>,
 ) -> Result<()> {
@@ -135,7 +294,11 @@ pub(super) fn coerce_filters<'a>(
         }
 
         // A filter default must never start a write or opt out of an existing scope.
-        if overrides_scopes(def) || parent.is_some_and(|ty| super::nested::is_write(document, ty, def)) {
+        // On @forceDelete, a spread object's own @trashed value precedes the field default.
+        let visibility = mutation.is_some_and(|m| m.keeps_visibility(def));
+        if (overrides_scopes(def) && !visibility)
+            || mutation.is_some_and(|m| super::nested::is_write(document, m.model_type, def))
+        {
             if !expanding.is_empty() {
                 args.remove(&def.name);
             }
@@ -160,7 +323,7 @@ pub(super) fn coerce_filters<'a>(
                 defaults.added.push((defaults.path.clone(), def));
             }
         } else {
-            coerce_filter_value(document, &def.ty, value, parent.filter(|_| spread), expanding)?;
+            coerce_filter_value(document, &def.ty, value, mutation.filter(|_| spread), expanding)?;
         }
         if defaulted {
             expanding.pop();
@@ -174,7 +337,7 @@ fn coerce_filter_value<'a>(
     document: &'a Document,
     ty: &Ty,
     value: &mut Json,
-    parent: Option<&str>,
+    mutation: Option<MutationFilters<'_>>,
     expanding: &mut Vec<&'a InputValueDef>,
 ) -> Result<()> {
     if value.is_null() {
@@ -186,13 +349,13 @@ fn coerce_filter_value<'a>(
         }
         if let Json::Array(items) = value {
             for value in items {
-                coerce_filter_value(document, item, value, parent, expanding)?;
+                coerce_filter_value(document, item, value, mutation, expanding)?;
             }
         }
     } else if let Json::Object(row) = value
         && let Some(fields) = input_fields(document, ty)
     {
-        coerce_filters(document, fields, row, parent, expanding, None)?;
+        coerce_filters(document, fields, row, mutation, expanding, None)?;
     }
     Ok(())
 }
@@ -897,6 +1060,9 @@ pub(crate) enum WhereConditions {
 pub(crate) struct BuilderArgs {
     pub(crate) custom_values: Row,
     pub(crate) conditions: Vec<Condition>,
+    /// Filters from schema defaults on a delete or restore. They apply after the guard has accepted the
+    /// client's own selection.
+    pub(super) defaults: Option<Box<BuilderArgs>>,
     pub(crate) orders: Vec<Order>,
     /// Retain malformed clauses for helper rejection without changing native omission.
     pub(crate) invalid_orders: bool,

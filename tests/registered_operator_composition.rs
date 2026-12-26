@@ -3,6 +3,7 @@
 
 mod common;
 
+use common::query_event_counter as read_counter;
 use laravel::testing::prelude::*;
 use laravel_lighthouse::query::{Condition, Operator};
 use laravel_lighthouse::{
@@ -20,21 +21,6 @@ fn capture_schema() -> Lighthouse {
             keep(where: _ @whereConditions(columns: ["id"])): Boolean! @field(resolver: "Keep")
         } type Post { id: ID! }"#,
     )
-}
-
-async fn read_counter(app: &laravel::foundation::Application) -> Arc<AtomicUsize> {
-    app.graphql("{ __typename }").await.assert_graphql_ok();
-    let reads = Arc::new(AtomicUsize::new(0));
-    let observed = Arc::clone(&reads);
-    app.scope(async || {
-        laravel::db::listen(move |_| {
-            observed.fetch_add(1, Ordering::SeqCst);
-        });
-        Ok::<_, laravel::Error>(())
-    })
-    .await
-    .unwrap();
-    reads
 }
 
 #[laravel::test]

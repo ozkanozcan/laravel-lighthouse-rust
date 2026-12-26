@@ -150,6 +150,7 @@ async fn registered_native_delivers_helper_rejected_carriers_unchanged_to_select
 #[cfg(all(feature = "laravel", feature = "search"))]
 mod http {
     use super::{CARRIERS, UNSUPPORTED, WRAPPERS, boundary_condition, common};
+    use common::read_query_counter as read_counter;
     use laravel::testing::prelude::*;
     use laravel_lighthouse::query::{Condition, Operator};
     use laravel_lighthouse::{AssertsGraphQL, Error, Lighthouse, LighthouseServiceProvider, MakesGraphQLRequests};
@@ -158,23 +159,6 @@ mod http {
         Arc,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     };
-
-    async fn read_counter(app: &laravel::foundation::Application) -> Arc<AtomicUsize> {
-        app.graphql("{ __typename }").await.assert_graphql_ok();
-        let reads = Arc::new(AtomicUsize::new(0));
-        let observed = Arc::clone(&reads);
-        app.scope(async || {
-            laravel::db::listen(move |info| {
-                if info.read {
-                    observed.fetch_add(1, Ordering::SeqCst);
-                }
-            });
-            Ok::<_, laravel::Error>(())
-        })
-        .await
-        .unwrap();
-        reads
-    }
 
     fn shifted_window(column: &str, value: Option<&Value>) -> laravel_lighthouse::Result<Condition> {
         assert_eq!(column, "votes");

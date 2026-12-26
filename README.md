@@ -653,6 +653,8 @@ Use `ids: [ID!]! @whereKey` to require the argument in the schema.
 Deletes and restores also support a plain ID argument or a filtered selection without `@whereKey`.
 An order, a limit or an empty condition group alone cannot identify the rows to change. If a limit
 is supplied, it caps the write itself. Row-level authorization and the write use the same selection.
+Only arguments that the client sends, or that `@inject` sets, select rows. Defaults of filters and limits
+narrow that selection.
 
 A soft-deleting table is one with a `deleted_at` column (or a registered model with a `deleted_at` field). Morph
 type columns hold each model's morph value: `Model::META.morph` for registered models (`post`), the snake case model
@@ -920,6 +922,8 @@ Uploads follow the GraphQL multipart request specification: declare
   the model in a `@field` resolver, as in `createNote(title: String!): Note! @field(resolver: "CreateNote")` with
   `.resolver("CreateNote", |info| async move { ... Note::create().title(title).await ... })`.
 - `@hasOneThrough` and `@hasManyThrough` need the `through` model; irregular morph names need `morphName`.
+- On `@delete`, `@restore` and `@forceDelete` without `@whereKey`, a default never selects rows. Lighthouse deletes
+  the rows that match a default filter when the client sends no arguments, and ignores a plain ID next to such a filter.
 - `@find` needs at least one argument with a query directive (`@eq`, `@whereKey`, ...).
 - Plain relations are batched by default. The framework can batch [paginated relations](#paginated-relations)
   on SQLite, MySQL 8.4 and MariaDB 11.4 and loads unsupported queries separately for each parent.

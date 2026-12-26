@@ -163,6 +163,32 @@ input ReportFilter {
     label: String = "green" @eq
 }
 
+input NoteVisibility {
+    trashed: Trashed = WITHOUT @trashed
+}
+
+input NoteScope {
+    visibility: NoteVisibility = {} @spread
+}
+
+input ArchivedNoteScope {
+    visibility: NoteVisibility = { trashed: ONLY } @spread
+}
+
+input NoteDeletionFilter {
+    trashed: Trashed @trashed
+}
+
+input NoteLabelVisibility {
+    label: String = "blue" @eq
+    trashed: Trashed @trashed
+}
+
+input FilteredNoteVisibility {
+    filter: NoteFilter = {} @spread
+    trashed: Trashed @trashed
+}
+
 type Mutation {
     deleteNotes(ids: [ID!]! @whereKey, take: Int @limit): [Note!]!
         @delete
@@ -190,6 +216,61 @@ type Mutation {
         ids: [ID!]! @whereKey
         mode: Trashed = WITHOUT @trashed
         trashed: Trashed = WITH @trashed
+    ): [Note!]! @forceDelete @orderBy(column: "id", direction: DESC)
+
+    forceDeleteVisibleNotes(
+        ids: [ID!]! @whereKey
+        options: NoteVisibility @spread
+        mode: Trashed @trashed
+        unscoped: Boolean @withoutGlobalScopes(names: ["Illuminate\\Database\\Eloquent\\SoftDeletingScope"])
+    ): [Note!]! @forceDelete @orderBy(column: "id", direction: DESC)
+
+    forceDeleteVisibleNotesByDefault(ids: [ID!]! @whereKey, options: NoteVisibility = {} @spread): [Note!]!
+        @forceDelete
+        @orderBy(column: "id", direction: DESC)
+
+    forceDeleteScopedNotes(ids: [ID!]! @whereKey, scope: NoteScope @spread): [Note!]!
+        @forceDelete
+        @orderBy(column: "id", direction: DESC)
+
+    forceDeleteVisibleNotesByLabel(label: String! @eq, options: NoteVisibility = {} @spread): [Note!]!
+        @forceDelete
+        @orderBy(column: "id", direction: DESC)
+
+    forceDeleteArchivedNotes(ids: [ID!]! @whereKey, options: NoteVisibility = { trashed: ONLY } @spread): [Note!]!
+        @forceDelete
+        @orderBy(column: "id", direction: DESC)
+
+    forceDeleteArchivedNotesInScope(ids: [ID!]! @whereKey, scope: ArchivedNoteScope @spread): [Note!]!
+        @forceDelete
+        @orderBy(column: "id", direction: DESC)
+
+    forceDeleteArchivedNotesByLabel(label: String! @eq, options: NoteDeletionFilter = { trashed: ONLY } @spread): [Note!]!
+        @forceDelete
+        @orderBy(column: "id", direction: DESC)
+
+    forceDeleteNotesInSelection(
+        ids: [ID!] @in(key: "id")
+        deletedAt: String @eq(key: "deleted_at")
+        options: NoteLabelVisibility = { trashed: ONLY } @spread
+    ): [Note!]! @forceDelete @orderBy(column: "id", direction: DESC)
+
+    forceDeleteNotesByIdOrFilter(
+        id: ID
+        ids: [ID!] @in(key: "id")
+        options: NoteLabelVisibility = { trashed: ONLY } @spread
+    ): [Note!]! @forceDelete @orderBy(column: "id", direction: DESC)
+
+    forceDeleteGreenNotes(
+        id: ID
+        options: NoteLabelVisibility = { label: "green", trashed: WITHOUT } @spread
+    ): [Note!]! @forceDelete @orderBy(column: "id", direction: DESC)
+
+    forceDeleteNotesWithFilters(
+        id: ID
+        ids: [ID!] @in(key: "id")
+        where: _ @whereConditions(columns: ["id"])
+        options: FilteredNoteVisibility = { trashed: WITH } @spread
     ): [Note!]! @forceDelete @orderBy(column: "id", direction: DESC)
 
     deleteNotesByTitle(ids: [ID!] @whereKey, title: String! @eq): [Note!]

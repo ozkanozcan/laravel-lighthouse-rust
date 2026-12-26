@@ -105,6 +105,28 @@ Disabling `SoftDeletingScope` leaves both default and explicit `WITHOUT` in effe
 With two `@trashed` filters, `WITH` leaves `ONLY` in effect and `WITHOUT`
 combined with `ONLY` matches nothing.
 
+The `@forceDelete` cases for [spread defaults](https://github.com/ozkanozcan/laravel-lighthouse-rust/pull/93)
+select the same blue notes by ID or label. Note 22 is active and 33 is soft-deleted.
+For `forceDeleteArchivedNotes`, an omitted input variable takes the argument
+default `{ trashed: ONLY }` and removes 33. A supplied `{}` takes the input field
+default `WITHOUT` and removes 22. Explicit `null` skips both defaults and removes
+both notes. The cases also cover nested spreads and operation variable defaults.
+For `forceDeleteNotesInSelection`, the ID list includes two more soft-deleted
+notes. The default blue label excludes 55 (no label) and 66 (green), even
+when the visibility default selects only soft-deleted notes.
+Run `composer test -- --filter 'test_force_delete.*spread'` to compare them.
+
+Without `@whereKey`, a default never selects rows in Rust. It can only narrow the
+rows that the client's own arguments select. Two results differ from PHP, and the
+case names say so:
+
+- `forceDeleteNotesInSelection` and `forceDeleteGreenNotes` without arguments.
+  PHP removes the notes that match the default label. Rust removes none.
+- `forceDeleteGreenNotes(id: 22)`. PHP ignores the unannotated ID and removes the
+  green note 44. Rust treats `id` as the key, and the default label excludes note 22.
+
+Run `composer test -- --filter 'Rust removes none'` to compare them.
+
 When clients omit `ids` on `deleteNotesByTitle` or `restoreNotesByTitle`,
 PHP selects rows by title alone. Rust rejects the mutation and leaves every row
 unchanged. Passing `null` or `[]` selects no rows on either side.
@@ -116,7 +138,7 @@ expected GraphQL error.
 For a mutation, list the ordered response IDs as strings. Use `deleted`
 for all IDs that should be soft-deleted afterwards,
 including previously deleted rows, or `removed` for IDs physically removed by
-`@forceDelete`. Use `rustDeleted`, `rustRemoved` or `rustError` for a known
+`@forceDelete`. Use `rustDeleted`, `rustRemoved`, `rustIds` or `rustError` for a known
 mutation difference and explain it in the case name. Remove the separate
 expectation when Rust matches PHP.
 

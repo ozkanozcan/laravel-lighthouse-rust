@@ -163,7 +163,12 @@ final class NoteCompatibilityTest extends TestCase
 
     /**
      * @param  array{query: string, variables: array}  $request
-     * @param  list<array{id: string, label: ?string, comments?: list<array{id: string}>}>  $notes
+     * @param  list<array{
+     *     id: string,
+     *     label: ?string,
+     *     comments?: list<array{id: string}>,
+     *     preloadedComments?: list<array{noteId: string}>,
+     * }>  $notes
      * @param  list<array{id: string, label: ?string}>|null  $rustNotes
      */
     #[DataProviderExternal(FilterCases::class, 'all')]

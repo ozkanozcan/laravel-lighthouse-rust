@@ -7,7 +7,12 @@ final class FilterCases
     /**
      * @return array<string, array{
      *     request: array{query: string, variables: array},
-     *     notes: list<array{id: string, label: ?string, comments?: list<array{id: string}>}>,
+     *     notes: list<array{
+     *         id: string,
+     *         label: ?string,
+     *         comments?: list<array{id: string}>,
+     *         preloadedComments?: list<array{noteId: string}>,
+     *     }>,
      *     rustNotes?: list<array{id: string, label: ?string}>,
      *     phpError?: string,
      * }>
@@ -222,6 +227,17 @@ final class FilterCases
             ),
             '@lazyLoad preserves @orderBy on comments within each note' => $case(
                 '{ notes: notesWithComments { id label comments { id } } }', [], $withComments,
+            ),
+
+            // The preloaded relation has no guaranteed order. Check its parent IDs instead.
+            '@lazyLoad exposes the preloaded comments for each note through @rename' => $case(
+                '{ notes: notesWithComments { id label comments { id } preloadedComments { noteId } } }',
+                [],
+                [
+                    $withComments[0] + ['preloadedComments' => [['noteId' => '11'], ['noteId' => '11']]],
+                    $withComments[1] + ['preloadedComments' => [['noteId' => '22'], ['noteId' => '22']]],
+                    $withComments[2] + ['preloadedComments' => []],
+                ],
             ),
 
             '@scope skips an absent argument' => $case('{ notes: scopedNotes { id label } }', [], $all),

@@ -3,6 +3,7 @@ type Note {
     title: String!
     label: String
     comments: [Comment!]! @hasMany @orderBy(column: "id", direction: DESC)
+    preloadedComments: [Comment!]! @rename(attribute: "comments")
     commentPage: [Comment!]! @hasMany(relation: "comments", type: PAGINATOR) @orderBy(column: "id", direction: DESC)
     commentSimple: [Comment!]! @hasMany(relation: "comments", type: SIMPLE) @orderBy(column: "id", direction: DESC)
     commentConnection: [Comment!]! @hasMany(relation: "comments", type: CONNECTION) @orderBy(column: "id", direction: DESC)
@@ -24,6 +25,7 @@ type Note {
 
 type Comment {
     id: ID!
+    noteId: ID! @rename(attribute: "note_id")
 }
 
 type Review {

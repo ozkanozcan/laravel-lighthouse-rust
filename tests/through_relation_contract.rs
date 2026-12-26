@@ -42,9 +42,9 @@ async fn explicit_four_key_through_selection_preserves_aliases_parent_and_relate
 
     for batching in ["true", "false"] {
         let lighthouse = Lighthouse::new()
-            .model_table("ParentStorage", "s13_parents", "parent_pk")
-            .model_table("BridgeStorage", "s13_bridges", "bridge_pk")
-            .model_table("TargetStorage", "s13_targets", "target_pk")
+            .model_table("ParentStorage", "through_selection_parents", "parent_pk")
+            .model_table("BridgeStorage", "through_selection_bridges", "bridge_pk")
+            .model_table("TargetStorage", "through_selection_targets", "target_pk")
             .schema_sdl(
                 r#"type Query {
                     parents: [Parent!]! @all(scopes: ["visibleParent"]) @orderBy(column: "parent_pk")
@@ -79,7 +79,7 @@ async fn explicit_four_key_through_selection_preserves_aliases_parent_and_relate
             let connection = db::default_connection()?;
             connection
                 .schema()
-                .create("s13_parents", |table| {
+                .create("through_selection_parents", |table| {
                     table.big_integer("parent_pk");
                     table.big_integer("lookup");
                     table.boolean("visible");
@@ -88,7 +88,7 @@ async fn explicit_four_key_through_selection_preserves_aliases_parent_and_relate
                 .await?;
             connection
                 .schema()
-                .create("s13_bridges", |table| {
+                .create("through_selection_bridges", |table| {
                     table.big_integer("bridge_pk");
                     table.big_integer("parent_ref");
                     table.big_integer("target_ref");
@@ -96,14 +96,14 @@ async fn explicit_four_key_through_selection_preserves_aliases_parent_and_relate
                 .await?;
             connection
                 .schema()
-                .create("s13_targets", |table| {
+                .create("through_selection_targets", |table| {
                     table.big_integer("target_pk");
                     table.big_integer("link_code");
                     table.boolean("visible");
                     table.timestamp("deleted_at").nullable();
                 })
                 .await?;
-            db::table("s13_parents")
+            db::table("through_selection_parents")
                 .insert([
                     values! { parent_pk: 1, lookup: 101, visible: true, deleted_at: None::<String> },
                     values! { parent_pk: 2, lookup: 202, visible: true, deleted_at: None::<String> },
@@ -113,7 +113,7 @@ async fn explicit_four_key_through_selection_preserves_aliases_parent_and_relate
                     values! { parent_pk: 6, lookup: 606, visible: true, deleted_at: None::<String> },
                 ])
                 .await?;
-            db::table("s13_bridges")
+            db::table("through_selection_bridges")
                 .insert([
                     values! { bridge_pk: 11, parent_ref: 101, target_ref: 501 },
                     values! { bridge_pk: 12, parent_ref: 202, target_ref: 502 },
@@ -124,7 +124,7 @@ async fn explicit_four_key_through_selection_preserves_aliases_parent_and_relate
                     values! { bridge_pk: 17, parent_ref: 505, target_ref: 506 },
                 ])
                 .await?;
-            db::table("s13_targets")
+            db::table("through_selection_targets")
                 .insert([
                     values! { target_pk: 1001, link_code: 501, visible: true, deleted_at: None::<String> },
                     values! { target_pk: 1002, link_code: 502, visible: true, deleted_at: None::<String> },

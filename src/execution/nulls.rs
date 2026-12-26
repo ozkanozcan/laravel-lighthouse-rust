@@ -8,20 +8,26 @@ use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use async_graphql::extensions::{Extension, ExtensionContext, ExtensionFactory, NextExecute, NextResolve, ResolveInfo};
-use async_graphql::{PathSegment, QueryPathNode, QueryPathSegment, Response, ServerError, ServerResult, Value};
+use super::resolve::Shared;
+use crate::engine::extensions::{Extension, ExtensionContext, ExtensionFactory, NextExecute, NextResolve, ResolveInfo};
+use crate::engine::{PathSegment, QueryPathNode, QueryPathSegment, Response, ServerError, ServerResult, Value};
+use crate::registry::ScalarCodec;
 
 /// Creates the per-request [`NullPropagation`].
-pub(super) struct NullPropagationFactory;
+pub(super) struct NullPropagationFactory(pub(super) Arc<Shared>);
 
 impl ExtensionFactory for NullPropagationFactory {
     fn create(&self) -> Arc<dyn Extension> {
-        Arc::new(NullPropagation::default())
+        Arc::new(NullPropagation {
+            shared: Arc::clone(&self.0),
+            failed: AtomicBool::default(),
+            state: Mutex::default(),
+        })
     }
 }
 
-#[derive(Default)]
 struct NullPropagation {
+    shared: Arc<Shared>,
     /// Whether any field failed. Requests without failures never build a path.
     failed: AtomicBool,
     state: Mutex<State>,
@@ -38,6 +44,20 @@ impl NullPropagation {
     fn state(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
+}
+
+/// Serialize a completed leaf. `null` never reaches the codec.
+fn serialize(codec: &ScalarCodec, domain: Value, non_null: bool) -> crate::Result<Value> {
+    if domain == Value::Null {
+        return Ok(domain);
+    }
+    let value = crate::engine::value((codec.serialize)(&super::value::to_json(domain))?);
+    if non_null && value == Value::Null {
+        return Err(crate::Error::internal(
+            "Scalar serializer returned null for a non-null field.",
+        ));
+    }
+    Ok(value)
 }
 
 fn error_path(node: &QueryPathNode<'_>) -> Vec<PathSegment> {
@@ -68,7 +88,7 @@ fn set_null(data: &mut Value, path: &[String]) {
     }
 }
 
-#[async_graphql::async_trait::async_trait]
+#[crate::engine::async_trait]
 impl Extension for NullPropagation {
     async fn execute(
         &self,
@@ -98,7 +118,33 @@ impl Extension for NullPropagation {
         let node = info.path_node;
         let non_null = info.return_type.ends_with('!');
 
-        let value = match next.run(ctx, info).await {
+        let codec = self
+            .shared
+            .lighthouse
+            .codec_for(&self.shared.document, info.return_type.trim_end_matches('!'))
+            .map(|codec| {
+                (
+                    codec,
+                    info.field.alias.as_ref().map_or(info.field.name.pos, |alias| alias.pos),
+                )
+            });
+
+        let mut outcome = next.run(ctx, info).await;
+        let mut codec_failed = false;
+        if let Some((codec, position)) = codec
+            && let Ok(Some(domain)) = &mut outcome
+        {
+            match serialize(codec, std::mem::take(domain), non_null) {
+                Ok(value) => *domain = value,
+                Err(error) => {
+                    codec_failed = true;
+                    let error = super::graphql_error(&self.shared, error, Some(*node));
+                    outcome = Err(error.into_server_error(position));
+                }
+            }
+        }
+
+        let value = match outcome {
             Ok(value) => {
                 if !self.failed.load(Ordering::Acquire) || !self.state().nulls.contains(&node.to_string_vec()) {
                     return Ok(value);
@@ -110,7 +156,8 @@ impl Extension for NullPropagation {
                     error.path = error_path(node);
                 }
                 // The engine stops a list at the first item error and hands that error to the list.
-                if non_null && matches!(node.segment, QueryPathSegment::Index(_)) {
+                // A failed serialization is recorded here instead, so the other items still complete.
+                if non_null && matches!(node.segment, QueryPathSegment::Index(_)) && !codec_failed {
                     return Err(error);
                 }
                 let mut state = self.state();

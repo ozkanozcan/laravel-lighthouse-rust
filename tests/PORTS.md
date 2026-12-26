@@ -29,6 +29,32 @@ The where-conditions handler adaptation uses **nuwave/lighthouse v6.77.1**, comm
 | `tests/Unit/Schema/DirectiveLocatorTest.php::testThrowsIfDirectiveNameCanNotBeResolved` | `extensions.rs::test_throws_if_directive_name_cannot_be_resolved` | Unknown foobar yields native SchemaError, not PHP exception identity. |
 | `tests/Unit/Schema/DirectiveLocatorTest.php::testThrowsExceptionWhenMultipleFieldResolverDirectives` | `extensions.rs::test_throws_when_multiple_field_resolver_directives` | Rejects custom/custom and custom/builtin resolver combinations; PHP fixture uses hasMany/belongsTo. |
 
+## Scalar codecs
+
+Oracle: **nuwave/lighthouse v6.72.5**, commit **`574cdcfe20331cb8bb8c3a82288a3d78f9656561`**.
+Selected roles are adapted in `scalars.rs`, preserving its complete original MIT notice. PHP was consulted,
+not executed; this is not full PHP/date-provider parity.
+
+| PHP source/method | Rust test | Adaptation |
+|---|---|---|
+| `tests/Unit/Schema/TypeRegistryTest.php::testTransformScalars` | `test_parses_value_string` | Observe integer domain JSON through public execution, not PHP scalar-object identity. |
+| `TypeRegistryTest.php::{testPointToScalarClassThroughDirective,testPointToScalarClassThroughDirectiveWithoutNamespace}` | `test_named_and_explicit_scalar_bindings`, `asymmetric_directions_and_legacy_predicates` | Explicit native registration replaces PHP namespace discovery; aliases are additional Rust behavior. |
+| `tests/Unit/Schema/Types/Scalars/DateScalarTestBase.php::testParsesValueString` | `test_parses_value_string`, `date_scalar_provider_values_cross_the_public_execution_boundary` | Supplied variable crosses the wire/domain boundary; synthetic integer and Jiff replace Carbon. |
+| `DateScalarTestBase.php::testParsesLiteral` | `nested_defaults_and_once_only_parsing`, `date_scalar_provider_values_cross_the_public_execution_boundary` | Literal parsing roles, with native list/default controls labeled separately. |
+| `DateScalarTestBase.php::{testThrowsIfParseValueInvalidDate,testThrowsIfParseLiteralNonString,testThrowsClientSafeErrorIfParseLiteralInvalidDate}` | `invalid_inputs_never_reach_resolver`, `date_scalar_provider_values_cross_the_public_execution_boundary` | Safe error before the affected callback, both input forms; GraphQL owns non-null rejection. |
+| `DateScalarTestBase.php::testThrowsIfSerializingInvalidDates` | `invalid_output_is_client_safe`, `date_scalar_provider_values_cross_the_public_execution_boundary` | Private invalid-domain errors are masked; nullable output bypasses serialization for null. |
+| `DateScalarTestBase.php::testCanonicalizesValidDateString` | `test_canonicalizes_valid_domain_output`, `date_scalar_provider_values_cross_the_public_execution_boundary` | Canonical wire output; no PHP object identity or every-date-provider claim. |
+
+These files are native tests, not PHP ports:
+
+- `scalar_codec_boundaries.rs`: where codecs parse and serialize, defaults, enum values, guards, error paths, alias
+  precedence, and scalars that only have a `Lighthouse::scalar` check.
+- `scalar_codec_mutations.rs`: the rows native mutations write and delete on SQLite, with and without a codec.
+- `scalar_codec_mutations_and_defaults.rs`: omitted defaults, nested writes, scopes and custom handlers over a
+  recording data source.
+- `scalar_condition_defaults.rs`: `@whereConditions` inputs beside a codec argument.
+- `scalar_codec_http.rs`: single and batched requests over the provider's route.
+
 ## Blank unrestricted helper ordering (native regression, not a PHP port)
 
 `builder_enhancement.rs::enhancement_rejects_blank_unrestricted_order_lists_before_scopes_or_reads`
@@ -323,7 +349,29 @@ PHP was consulted, not executed or copied. These native tests do not establish f
   contract runs with default features and with `--no-default-features --features laravel,sqlite`.
 
 Field validators now use the ordinary argument/validation pipeline instead of the attribute-only fast path.
-This does not change the supported rules or add traversal through multiple nested input-list dimensions.
+This does not change the supported rules.
+
+## Native nested input validation (not PHP ports)
+
+These native `nested_validation.rs` tests cover `@rules` and input `@validator` on inputs inside nested lists such
+as `[[Item]]`, and argument rules on attribute fields that have no resolver directive. No PHP source was ported:
+
+- `nested_registered_callbacks_without_where_key` and `nested_registered_callbacks_with_where_key`: registered
+  validators run for the field, the input and every item of a nested list, whether or not the field has `@whereKey`.
+- `nested_malformed_callbacks_without_where_key_fail_closed` and
+  `nested_malformed_callbacks_with_where_key_fail_closed`: an unsupported callback rule on a nested item stops the
+  request before the resolver.
+- `nested_non_null_coercion_stops_before_validation_and_resolver`: a null in a non-null nested list fails GraphQL
+  coercion, so neither validation nor the resolver runs.
+- `invalid_nested_sdl_rules_reject_schema_before_any_request`: an invalid `@rules` definition on a nested input
+  fails the schema build.
+- `nested_model_reads_with_and_without_where_key_preserve_validation_fencing`: model reads over HTTP and SQLite
+  validate nested items the same way with and without a key filter.
+- `implicit_scalar_attribute_rejects_malformed_nested_callback`,
+  `implicit_list_attribute_rejects_malformed_nested_callback`,
+  `implicit_scalar_attribute_validates_before_returning_stored_value` and
+  `implicit_list_attribute_validates_before_returning_stored_value`: an attribute field with argument rules leaves
+  the attribute-only fast path and validates before it returns the stored value.
 
 ## Native upserts and text IDs
 

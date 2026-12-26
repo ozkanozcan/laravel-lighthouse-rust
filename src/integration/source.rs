@@ -162,16 +162,19 @@ fn zero_satisfies(operator: Operator, amount: i64) -> bool {
     }
 }
 
+fn lookup_column<'a>(table: &str, column: &'a str) -> &'a str {
+    column
+        .strip_prefix(table)
+        .and_then(|name| name.strip_prefix('.'))
+        .unwrap_or(column)
+}
+
 fn to_condition(condition: &Condition, tables: &Tables, table: &str, text_keys: &[String]) -> db::Condition {
     let bind_lookup = |column: &str, value: &Json| {
-        if !text_keys.is_empty() {
-            let key = column
-                .strip_prefix(table)
-                .and_then(|name| name.strip_prefix('.'))
-                .unwrap_or(column);
-            if let Some(text) = text_key_value(key, value, text_keys) {
-                return db::Value::Text(Some(Cow::Owned(text)));
-            }
+        if !text_keys.is_empty()
+            && let Some(text) = text_key_value(lookup_column(table, column), value, text_keys)
+        {
+            return db::Value::Text(Some(Cow::Owned(text)));
         }
         bind(value)
     };
@@ -330,6 +333,57 @@ fn builder(spec: &QuerySpec, tables: &Tables, with_order: bool) -> Builder {
     }
 
     query
+}
+
+// PivotRows appends the related keys last. Count the other bindings before expanding
+// the list so SQLite can still order and page all matches in one statement.
+async fn select_builder(mut spec: QuerySpec, tables: &Tables) -> ::laravel::Result<Builder> {
+    let membership = spec.conditions.pop_if(|item| {
+        spec.limit.is_some() && matches!(item, Condition::In { values, negate: false, .. } if values.len() > 1)
+    });
+    let rows = builder(&spec, tables, true);
+    let Some(mut item) = membership else {
+        return Ok(rows);
+    };
+    let text_keys = tables.get(&spec.table).map_or(&[][..], |info| info.text_keys.as_ref());
+    if let Condition::In { column, values, .. } = &mut item
+        && db::default_connection()?.driver() == db::Driver::Sqlite
+        && values.len() + rows.to_sql()?.bindings().len() > pagination::MAX_BINDINGS
+    {
+        let key = lookup_column(&spec.table, column);
+        for value in values.iter_mut() {
+            if let Some(text) = text_key_value(key, value, text_keys) {
+                *value = text.into();
+            } else if value.is_u64() && !value.is_i64() {
+                // Let the driver reject out-of-range integers instead of rounding them to REAL in json_each.
+                return Ok(rows.filter(to_condition(&item, tables, &spec.table, text_keys)));
+            }
+        }
+        let members = sqlite_keys(&spec.table, key, values).await?;
+        return Ok(rows.filter(col(column.as_str()).is_in(members)));
+    }
+
+    Ok(rows.filter(to_condition(&item, tables, &spec.table, text_keys)))
+}
+
+// An IN list applies numeric affinity even to a REAL column. Leaving json_each.value
+// untyped keeps large integers exact there. Only TEXT columns need +value so SQLite
+// converts numeric keys to text, just as it would for individual bindings.
+async fn sqlite_keys(table: &str, column: &str, values: &[Json]) -> ::laravel::Result<Builder> {
+    let columns = match table.split_once('.') {
+        Some((schema, name)) => db::raw!("pragma_table_xinfo({name}, {schema})"),
+        None => db::raw!("pragma_table_xinfo({table})"),
+    };
+    let text = db::table(columns)
+        .filter(db::raw!(
+            "name = {column} collate nocase and instr(upper(type), 'INT') = 0 and \
+            (instr(upper(type), 'CHAR') or instr(upper(type), 'CLOB') or instr(upper(type), 'TEXT'))"
+        ))
+        .exists()
+        .await?;
+    let value = if text { db::raw!("+value") } else { db::raw!("value") };
+    let keys = serde_json::to_string(values)?;
+    Ok(db::table(db::raw!("json_each({keys})")).select([value]))
 }
 
 /// Lower validated helper groups iteratively; native query lowering remains unchanged.
@@ -713,7 +767,8 @@ impl DataSource for LaravelSource {
     fn select(&self, query: QuerySpec) -> BoxFuture<'_, Result<Vec<Row>>> {
         Box::pin(async move {
             let tables = self.tables(&[&query]).await;
-            let rows: Vec<DynRow> = builder(&query, &tables, true).get().await.map_err(internal)?;
+            let selection = select_builder(query, &tables).await.map_err(internal)?;
+            let rows: Vec<DynRow> = selection.get().await.map_err(internal)?;
             Ok(rows.into_iter().map(|row| row.0).collect())
         })
     }

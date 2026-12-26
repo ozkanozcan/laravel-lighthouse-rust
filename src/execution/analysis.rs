@@ -3,11 +3,11 @@
 
 use std::collections::{HashMap, HashSet};
 
-use async_graphql::parser::types::{
+use crate::engine::parser::types::{
     DocumentOperations, ExecutableDocument, FragmentDefinition, OperationDefinition, OperationType, Selection,
     SelectionSet,
 };
-use async_graphql::{Name, Positioned, Variables};
+use crate::engine::{Name, Positioned, Variables};
 use serde_json::Value as Json;
 
 use super::resolve::Shared;
@@ -32,7 +32,7 @@ fn operation<'a>(document: &'a ExecutableDocument, name: Option<&str>) -> Option
 /// Variables with neither an explicit value nor a default in the selected operation.
 pub(super) struct MissingVariables(pub(super) HashSet<Name>);
 
-pub(super) fn missing_variables(request: &mut async_graphql::Request) -> Option<MissingVariables> {
+pub(super) fn missing_variables(request: &mut crate::engine::Request) -> Option<MissingVariables> {
     let name = request.operation_name.clone();
     let op = operation(request.parsed_query().ok()?, name.as_deref())?;
     let mut missing: HashSet<_> = op
@@ -56,7 +56,7 @@ fn root_type(kind: OperationType) -> &'static str {
 /// A selected field with the type it was selected on.
 struct Selected<'a> {
     parent: String,
-    field: &'a async_graphql::parser::types::Field,
+    field: &'a crate::engine::parser::types::Field,
 }
 
 /// Flatten fragments: every field of a selection set, with the type it is selected on.
@@ -96,7 +96,7 @@ fn fields<'a>(
     }
 }
 
-fn arguments(field: &async_graphql::parser::types::Field, variables: &Variables) -> Row {
+fn arguments(field: &crate::engine::parser::types::Field, variables: &Variables) -> Row {
     field
         .arguments
         .iter()
@@ -197,7 +197,7 @@ fn selection_complexity(
                         definition
                             .arg("first")
                             .and_then(|arg| arg.default.clone())
-                            .and_then(|value| to_json(value).as_u64())
+                            .and_then(|value| value.into_json().as_u64())
                     })
                     .unwrap_or(1);
                 return 1 + children.saturating_mul(usize::try_from(first).unwrap_or(usize::MAX));

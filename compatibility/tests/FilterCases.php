@@ -57,6 +57,14 @@ final class FilterCases
         $builtNotes = 'query ($label: String) { notes: builtNotes(label: $label) { id label } }';
         $filteredNotes = 'query ($where: WhereConditions) { notes: filteredNotes(where: $where) { id label } }';
         $noteReport = 'query ($label: String) { notes: noteReport(label: $label) { id label } }';
+        $notesByFilter = 'query ($filter: NoteFilter) { notes: notesByFilter(filter: $filter) { id label } }';
+        $directLabel = 'query ($label: String) { notes: notesByFilter(filter: {}, label: $label) { id label } }';
+        $filteredReport = 'query ($filter: ReportFilter) { notes: filteredNoteReport(filter: $filter) { id label } }';
+        $notesByFilterFields = <<<'GRAPHQL'
+            query ($label: String, $tag: String) {
+                notes: notesByFilter(filter: { label: $label, tag: $tag }) { id label }
+            }
+            GRAPHQL;
 
         $case = static fn (string $query, array $variables, array $notes): array => [
             'request' => ['query' => $query, 'variables' => $variables],
@@ -227,6 +235,49 @@ final class FilterCases
             '@trashed uses the schema default with an omitted variable' => $case($notesByDeletion, [], $withTrashed),
             '@trashed with explicit null returns active notes' => $case($notesByDeletion, ['trashed' => null], $all),
             '@trashed returns only deleted notes when given ONLY' => $case($notesByDeletion, ['trashed' => 'ONLY'], $onlyTrashed),
+
+            '@spread skips input defaults when the argument is absent' => $case(
+                '{ notes: notesByFilter { id label } }', [], $all,
+            ),
+            '@spread skips input defaults with an omitted input variable' => $case($notesByFilter, [], $all),
+            '@spread skips input defaults with a null input' => $case($notesByFilter, ['filter' => null], $all),
+            '@spread applies field defaults to an empty input object' => $case(
+                '{ notes: notesByFilter(filter: {}) { id label } }', [], [$blue],
+            ),
+            '@spread applies field defaults to an empty object variable' => $case(
+                $notesByFilter, ['filter' => (object) []], [$blue],
+            ),
+            '@spread keeps the field default when a matching direct variable is omitted' => $case(
+                $directLabel, [], [$blue],
+            ),
+            'A direct null takes priority over an @spread default' => $case(
+                $directLabel, ['label' => null], [$unlabeled, $blue],
+            ),
+            '@spread keeps both field defaults with omitted variables' => $case($notesByFilterFields, [], [$blue]),
+            '@spread lets explicit null override the label default' => $case(
+                $notesByFilterFields, ['label' => null], [$unlabeled],
+            ),
+            '@spread keeps the tag default with an omitted variable and a supplied label' => $case(
+                $notesByFilterFields, ['label' => 'green'], [],
+            ),
+            '@spread lets a supplied tag override the tag default' => $case(
+                $notesByFilterFields, ['tag' => 'rust'], [],
+            ),
+            'A custom resolver applies the @eq default inside a supplied @spread input' => $case(
+                '{ notes: filteredNoteReport(filter: {}) { id label } }', [], [$green],
+            ),
+            'A custom resolver applies field defaults inside an empty @spread argument default' => $case(
+                '{ notes: filteredNoteReport { id label } }', [], [$green],
+            ),
+            'A custom resolver keeps the empty @spread argument default for an omitted variable' => $case(
+                $filteredReport, [], [$green],
+            ),
+            'A null variable overrides the empty @spread argument default' => $case(
+                $filteredReport, ['filter' => null], $all,
+            ),
+            'A direct @eq argument takes precedence over a matching @spread default' => $case(
+                '{ notes: filteredNoteReport(label: "blue", filter: {}) { id label } }', [], [$blue],
+            ),
 
             '@search uses the schema default without an argument' => $case(
                 '{ notes: searchedNotes { id label } }', [], [$unlabeled],

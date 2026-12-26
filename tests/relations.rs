@@ -1068,6 +1068,47 @@ async fn morph_many_paginator_defaults_and_limits_follow_directive_then_config()
 }
 
 #[laravel::test]
+async fn negative_relation_page_size_reports_an_error_for_every_parent() {
+    // PHP Lighthouse 6.79.0 stops at the first parent. This crate reports each failing field at its own path.
+    let lighthouse = common::lighthouse().schema_sdl(
+        r#"
+        type Query {
+            posts: [Post!]! @all @orderBy(column: "id")
+            nullablePosts: [Post]! @all @orderBy(column: "id")
+        }
+        type Post {
+            id: ID!
+            remarks: [Comment!]! @morphMany(type: PAGINATOR, morphName: "commentable")
+        }
+        type Comment { id: ID! }
+        "#,
+    );
+    let app = common::app_from(common::configure_with(
+        laravel_lighthouse::LighthouseServiceProvider::new(lighthouse).model::<common::Post>(),
+    ))
+    .await;
+    let message = "Requested pagination amount must be non-negative, got -1.";
+
+    let response = app.graphql("{ posts { id remarks(first: -1) { data { id } } } }").await;
+    let body = response.json();
+    let errors = body["errors"].as_array().unwrap();
+    assert_eq!(errors.len(), 4);
+    for (index, error) in errors.iter().enumerate() {
+        assert_eq!(error["message"], message);
+        assert_eq!(error["path"], json!(["posts", index, "remarks"]));
+    }
+    assert!(body["data"].is_null());
+
+    // The paginator field is non-null, so a nullable parent absorbs the error and its siblings still resolve.
+    let response = app
+        .graphql("{ nullablePosts { id remarks(first: -1) { data { id } } } }")
+        .await;
+    let body = response.json();
+    assert_eq!(body["errors"].as_array().unwrap().len(), 4);
+    assert_eq!(body["data"]["nullablePosts"], json!([null, null, null, null]));
+}
+
+#[laravel::test]
 async fn morph_many_simple_and_connection_pagination_keep_parent_and_type_scope() {
     let lighthouse = common::lighthouse().schema_sdl(
         r#"
@@ -1283,6 +1324,103 @@ async fn paginated_morph_to_many_and_inverse_keep_the_right_pivot_rows() {
             "tag": {"simple": empty}
         }),
     );
+}
+
+#[laravel::test]
+async fn indexed_simple_through_pages_respect_sqlites_binding_limit() {
+    let lighthouse = common::lighthouse().schema_sdl(
+        r#"
+        type Query { countries: [Country!]! @all @orderBy(column: "id") }
+        type Country {
+            posts: [Post!]! @hasManyThrough(through: "Author", secondKey: "user_id", type: SIMPLE, scopes: ["published"])
+                @orderBy(column: "id", direction: DESC)
+        }
+        type Post { id: ID! pivot: Author! }
+        type Author { id: ID! }
+        "#,
+    );
+    let provider = LighthouseServiceProvider::new(lighthouse).model::<common::Post>();
+    let (batched, unbatched) = pagination_apps(provider, async || {
+        // The keys alone fit. The published filter needs one more binding.
+        db::default_connection()?
+            .query(
+                "INSERT INTO countries(name) VALUES ('Second');
+                 CREATE INDEX posts_by_user ON posts(user_id);
+                 CREATE TABLE authors(id INTEGER PRIMARY KEY, country_id INTEGER);
+                 WITH RECURSIVE ids(id) AS (SELECT 1 UNION ALL SELECT id + 1 FROM ids WHERE id < 32766)
+                 INSERT INTO authors SELECT id, 1 FROM ids;
+                 UPDATE posts SET user_id = 32766, published = 1 WHERE id = 4;",
+            )
+            .unprepared()
+            .await?;
+        Ok(())
+    })
+    .await;
+
+    let query = "{
+        countries {
+            posts(first: 2) { data { id pivot { id } } paginatorInfo { hasMorePages } }
+            last: posts(first: 2, page: 2) { data { id } paginatorInfo { hasMorePages } }
+        }
+    }";
+    assert_same_page(&batched, &unbatched, query)
+        .await
+        .assert_json_path(
+            "data.countries.0.posts.data",
+            json!([{ "id": "4", "pivot": { "id": "32766" } }, { "id": "3", "pivot": { "id": "2" } }]),
+        )
+        .assert_json_path("data.countries.0.posts.paginatorInfo.hasMorePages", true)
+        .assert_json_path("data.countries.0.last.data", json!([{ "id": "1" }]))
+        .assert_json_path("data.countries.0.last.paginatorInfo.hasMorePages", false)
+        .assert_json_path("data.countries.1.posts.data", json!([]))
+        .assert_json_path("data.countries.1.posts.paginatorInfo.hasMorePages", false);
+}
+
+#[laravel::test]
+async fn oversized_through_keys_keep_integer_precision_and_text_comparisons() {
+    let lighthouse = common::lighthouse().schema_sdl(
+        r#"
+        type Query { country: Country @first }
+        type Country {
+            numeric: [Article!]! @hasManyThrough(through: "Author", secondKey: "number", type: SIMPLE)
+                @orderBy(column: "id", direction: DESC)
+            text: [Article!]! @hasManyThrough(through: "Author", secondKey: "code", type: SIMPLE)
+        }
+        type Article { id: ID! }
+        "#,
+    );
+    let app = common::app_from(common::configure_with(LighthouseServiceProvider::new(lighthouse))).await;
+    app.scope(async || {
+        // The REAL value is one less than the large author ID. The TEXT value matches integer key 1.
+        db::default_connection()?
+            .query(
+                "CREATE TABLE authors(id PRIMARY KEY, country_id INTEGER);
+                 WITH RECURSIVE ids(id) AS (SELECT 1 UNION ALL SELECT id + 1 FROM ids WHERE id < 32765)
+                 INSERT INTO authors SELECT id, 1 FROM ids;
+                 INSERT INTO authors VALUES (9007199254740993, 1), ('abc', 1);
+                 CREATE TABLE articles(id INTEGER PRIMARY KEY, number REAL, code TEXT);
+                 CREATE INDEX articles_by_number ON articles(number);
+                 INSERT INTO articles VALUES (3, 9007199254740992.0, '1'), (2, 'abc', NULL), (1, 'abc', NULL);",
+            )
+            .unprepared()
+            .await
+    })
+    .await
+    .unwrap();
+
+    app.graphql(
+        "{ country {
+            numeric(first: 1) { data { id } paginatorInfo { hasMorePages } }
+            last: numeric(first: 1, page: 2) { data { id } }
+            text(first: 1) { data { id } }
+        } }",
+    )
+    .await
+    .assert_graphql_ok()
+    .assert_json_path("data.country.numeric.data", json!([{ "id": "2" }]))
+    .assert_json_path("data.country.numeric.paginatorInfo.hasMorePages", true)
+    .assert_json_path("data.country.last.data", json!([{ "id": "1" }]))
+    .assert_json_path("data.country.text.data", json!([{ "id": "3" }]));
 }
 
 #[laravel::test]

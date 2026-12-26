@@ -2,12 +2,12 @@
 
 use std::fmt;
 
-use async_graphql::Value;
-use async_graphql::parser::types::{
+use crate::engine::parser::types::{
     BaseType, ConstDirective, InputValueDefinition, Type, TypeKind, TypeSystemDefinition,
 };
 use indexmap::IndexMap;
 
+use super::value::Value;
 use crate::error::SchemaError;
 
 /// A type reference such as `[User!]!`.
@@ -98,8 +98,8 @@ impl Ty {
         }
     }
 
-    pub(crate) fn to_dynamic(&self) -> async_graphql::dynamic::TypeRef {
-        use async_graphql::dynamic::TypeRef;
+    pub(crate) fn to_dynamic(&self) -> crate::engine::dynamic::TypeRef {
+        use crate::engine::dynamic::TypeRef;
 
         match self {
             Self::Named(name) => TypeRef::Named(name.clone().into()),
@@ -212,7 +212,7 @@ impl Directive {
             args: directive
                 .arguments
                 .iter()
-                .map(|(name, value)| (name.node.to_string(), value.node.clone()))
+                .map(|(name, value)| (name.node.to_string(), crate::engine::schema_value(value.node.clone())))
                 .collect(),
         }
     }
@@ -271,7 +271,10 @@ impl InputValueDef {
             name: value.name.node.to_string(),
             description: value.description.as_ref().map(|text| text.node.clone()),
             ty: Ty::from_parser(&value.ty.node),
-            default: value.default_value.as_ref().map(|value| value.node.clone()),
+            default: value
+                .default_value
+                .as_ref()
+                .map(|value| crate::engine::schema_value(value.node.clone())),
             directives: value
                 .directives
                 .iter()
@@ -349,7 +352,7 @@ impl EnumValueDef {
     pub(crate) fn internal_value(&self) -> serde_json::Value {
         self.directive("enum")
             .and_then(|directive| directive.args.get("value"))
-            .and_then(|value| value.clone().into_json().ok())
+            .map(Value::to_json)
             .unwrap_or_else(|| serde_json::Value::String(self.name.clone()))
     }
 }
@@ -461,6 +464,49 @@ impl HasDirectives for TypeDef {
 /// The names of the built-in scalars.
 pub const BUILTIN_SCALARS: [&str; 5] = ["Int", "Float", "String", "Boolean", "ID"];
 
+/// A place where a directive may be used, as listed in its definition.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DirectiveLocation {
+    /// `QUERY`
+    Query,
+    /// `MUTATION`
+    Mutation,
+    /// `SUBSCRIPTION`
+    Subscription,
+    /// `FIELD`
+    Field,
+    /// `FRAGMENT_DEFINITION`
+    FragmentDefinition,
+    /// `FRAGMENT_SPREAD`
+    FragmentSpread,
+    /// `INLINE_FRAGMENT`
+    InlineFragment,
+    /// `SCHEMA`
+    Schema,
+    /// `SCALAR`
+    Scalar,
+    /// `OBJECT`
+    Object,
+    /// `FIELD_DEFINITION`
+    FieldDefinition,
+    /// `ARGUMENT_DEFINITION`
+    ArgumentDefinition,
+    /// `INTERFACE`
+    Interface,
+    /// `UNION`
+    Union,
+    /// `ENUM`
+    Enum,
+    /// `ENUM_VALUE`
+    EnumValue,
+    /// `INPUT_OBJECT`
+    InputObject,
+    /// `INPUT_FIELD_DEFINITION`
+    InputFieldDefinition,
+    /// `VARIABLE_DEFINITION`
+    VariableDefinition,
+}
+
 /// A directive's SDL contract, retained for validation and executable registration.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
@@ -472,7 +518,7 @@ pub struct DirectiveDefinition {
     /// Arguments in declaration order, including descriptions, types and defaults.
     pub args: Vec<InputValueDef>,
     /// Exact type-system or executable locations.
-    pub locations: Vec<async_graphql::parser::types::DirectiveLocation>,
+    pub locations: Vec<DirectiveLocation>,
     /// The raw parser-reported repeatability flag, compared between definitions only. It is not public
     /// because parser 7.2.1 reports `true` even without the keyword; repeatability is not enforced.
     pub(crate) repeatable: bool,
@@ -515,7 +561,7 @@ impl Document {
 
     fn parse_with_mode(sdl: &str, mode: ParseMode) -> Result<Self, SchemaError> {
         let parsed =
-            async_graphql::parser::parse_schema(sdl).map_err(|error| SchemaError::Syntax(error.to_string()))?;
+            crate::engine::parser::parse_schema(sdl).map_err(|error| SchemaError::Syntax(error.to_string()))?;
         if mode == ParseMode::Extensions {
             super::parser_checks::validate(&parsed)?;
         }
@@ -544,7 +590,11 @@ impl Document {
                                 .iter()
                                 .map(|arg| InputValueDef::from_parser(&arg.node))
                                 .collect(),
-                            locations: directive.locations.iter().map(|location| location.node).collect(),
+                            locations: directive
+                                .locations
+                                .iter()
+                                .map(|location| crate::engine::directive_location(location.node))
+                                .collect(),
                             repeatable: directive.is_repeatable,
                         },
                     );
@@ -714,7 +764,7 @@ impl Document {
     }
 }
 
-fn field_from_parser(field: &async_graphql::parser::types::FieldDefinition) -> FieldDef {
+fn field_from_parser(field: &crate::engine::parser::types::FieldDefinition) -> FieldDef {
     FieldDef {
         name: field.name.node.to_string(),
         description: field.description.as_ref().map(|text| text.node.clone()),

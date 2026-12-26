@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex};
 
-use async_graphql::dataloader::Loader;
+use crate::engine::dataloader::Loader;
 use indexmap::IndexMap;
 use serde_json::Value as Json;
 use tokio::sync::oneshot;

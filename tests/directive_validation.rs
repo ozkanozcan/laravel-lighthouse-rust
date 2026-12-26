@@ -274,7 +274,7 @@ fn generated_enum_directive_defaults_validate_after_builtin_transforms() {
     assert!(graphql.document().types.contains_key("Trashed"));
     assert!(
         matches!(graphql.document().directive_definitions["tag"].args[0].default.as_ref(),
-        Some(async_graphql::Value::Enum(name)) if name.as_str() == "WITH")
+        Some(laravel_lighthouse::schema::Value::Enum(name)) if name.as_str() == "WITH")
     );
 }
 
@@ -294,7 +294,7 @@ fn generated_enum_directive_values_validate_after_builtin_transforms() {
         .iter()
         .find(|directive| directive.name == "tag")
         .unwrap();
-    assert!(matches!(&tag.args["mode"], async_graphql::Value::Enum(name) if name.as_str() == "WITH"));
+    assert!(matches!(&tag.args["mode"], laravel_lighthouse::schema::Value::Enum(name) if name.as_str() == "WITH"));
 }
 
 #[test]

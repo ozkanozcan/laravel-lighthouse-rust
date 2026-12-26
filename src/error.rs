@@ -94,32 +94,32 @@ impl Error {
 
     /// The GraphQL error a client receives.
     #[must_use]
-    pub fn to_graphql(&self, debug: bool) -> async_graphql::Error {
-        use async_graphql::{ErrorExtensions, Value};
+    pub(crate) fn to_graphql(&self, debug: bool) -> crate::engine::Error {
+        use crate::engine::{ErrorExtensions, Value};
 
         match self {
-            Self::Authentication { guards } => async_graphql::Error::new(self.to_string()).extend_with(|_, ext| {
+            Self::Authentication { guards } => crate::engine::Error::new(self.to_string()).extend_with(|_, ext| {
                 ext.set("guards", Value::List(guards.iter().cloned().map(Value::from).collect()));
             }),
             Self::Validation { messages, .. } => {
                 let mut map = IndexMap::new();
                 for (key, list) in messages {
                     map.insert(
-                        async_graphql::Name::new(key),
+                        crate::engine::Name::new(key),
                         Value::List(list.iter().cloned().map(Value::from).collect()),
                     );
                 }
-                async_graphql::Error::new(self.to_string()).extend_with(|_, ext| {
+                crate::engine::Error::new(self.to_string()).extend_with(|_, ext| {
                     ext.set("validation", Value::Object(map));
                 })
             }
             Self::Internal(message) if debug => {
-                async_graphql::Error::new("Internal server error").extend_with(|_, ext| {
+                crate::engine::Error::new("Internal server error").extend_with(|_, ext| {
                     ext.set("debugMessage", message.clone());
                 })
             }
-            Self::Internal(_) => async_graphql::Error::new("Internal server error"),
-            _ => async_graphql::Error::new(self.to_string()),
+            Self::Internal(_) => crate::engine::Error::new("Internal server error"),
+            _ => crate::engine::Error::new(self.to_string()),
         }
     }
 }

@@ -148,6 +148,76 @@ pub(crate) type BuilderFn = Arc<dyn Fn(&mut QuerySpec, &Row) + Send + Sync>;
 pub(crate) type GateFn = Arc<dyn Fn(GateCheck) -> BoxFuture<'static, Result<bool>> + Send + Sync>;
 pub(crate) type SearchFn = Arc<dyn Fn(String) -> BoxFuture<'static, Result<Vec<Json>>> + Send + Sync>;
 pub(crate) type ScalarFn = Arc<dyn Fn(&Json) -> bool + Send + Sync>;
+type ParseScalar = Arc<dyn Fn(&crate::schema::Value) -> Result<Json> + Send + Sync>;
+type SerializeScalar = Arc<dyn Fn(&Json) -> Result<crate::schema::Value> + Send + Sync>;
+
+/// How a custom scalar converts between its GraphQL form and the JSON value resolvers work with.
+///
+/// Register it with [`Lighthouse::scalar_codec`]. Cloning shares the two functions.
+#[derive(Clone)]
+pub struct ScalarCodec {
+    pub(crate) parse: ParseScalar,
+    pub(crate) serialize: SerializeScalar,
+}
+
+impl ScalarCodec {
+    /// Create a codec from two functions. `parse` turns an incoming GraphQL value into the value resolvers and
+    /// queries receive. `serialize` turns a resolved or stored value into the GraphQL value of the response.
+    ///
+    /// Neither function is called for `null`. `parse` may return JSON `null`, also for a non-null argument.
+    /// `serialize` may return [`Null`](crate::schema::Value::Null) only where the field is nullable.
+    ///
+    /// Return [`Error::client`](crate::Error::client) for a message the client may see and
+    /// [`Error::internal`](crate::Error::internal) for one it may not. Both functions are synchronous and can run
+    /// for several requests at once, so they must not block.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use laravel_lighthouse::schema::Value;
+    /// use laravel_lighthouse::{Error, GraphQL, Lighthouse, ScalarCodec};
+    /// use serde_json::json;
+    ///
+    /// // "12.50" in GraphQL, 1250 in resolvers and in the database.
+    /// let money = ScalarCodec::new(
+    ///     |value| match value {
+    ///         Value::String(text) => text
+    ///             .split_once('.')
+    ///             .filter(|(_, cents)| cents.len() == 2)
+    ///             .and_then(|(units, cents)| format!("{units}{cents}").parse::<u64>().ok())
+    ///             .map(|cents| json!(cents))
+    ///             .ok_or_else(|| Error::client("Expected an amount like 12.50.")),
+    ///         _ => Err(Error::client("Expected an amount like 12.50.")),
+    ///     },
+    ///     |stored| {
+    ///         let cents = stored.as_u64().ok_or_else(|| Error::internal("The amount is not an integer."))?;
+    ///         Ok(Value::String(format!("{}.{:02}", cents / 100, cents % 100)))
+    ///     },
+    /// );
+    ///
+    /// let graphql = GraphQL::build(
+    ///     Lighthouse::new()
+    ///         .schema_sdl(r#"
+    ///             scalar Money
+    ///             type Query { double(amount: Money!): Money! @field(resolver: "Double") }
+    ///         "#)
+    ///         .scalar_codec("Money", money)
+    ///         .resolver("Double", |info| async move { Ok(json!(info.args["amount"].as_u64().unwrap_or(0) * 2)) }),
+    /// )?;
+    /// # let _ = graphql;
+    /// # Ok::<(), laravel_lighthouse::SchemaError>(())
+    /// ```
+    pub fn new<P, S>(parse: P, serialize: S) -> Self
+    where
+        P: Fn(&crate::schema::Value) -> Result<Json> + Send + Sync + 'static,
+        S: Fn(&Json) -> Result<crate::schema::Value> + Send + Sync + 'static,
+    {
+        Self {
+            parse: Arc::new(parse),
+            serialize: Arc::new(serialize),
+        }
+    }
+}
 pub(crate) type GlobalScopeFn = Arc<dyn Fn(&mut QuerySpec) + Send + Sync>;
 pub(crate) type TypeResolverFn = Arc<dyn Fn(&Row) -> Option<String> + Send + Sync>;
 pub(crate) type EventFn = Arc<dyn Fn(Json, Context) -> BoxFuture<'static, Result<()>> + Send + Sync>;
@@ -215,6 +285,8 @@ pub struct Lighthouse {
     #[cfg(feature = "laravel")]
     pub(crate) model_bindings: Vec<ModelBinding>,
     pub(crate) scalars: HashMap<String, ScalarFn>,
+    pub(crate) scalar_codecs: HashMap<String, ScalarCodec>,
+    pub(crate) scalar_aliases: HashMap<String, String>,
     pub(crate) morphs: HashMap<String, String>,
     pub(crate) global_scopes: HashMap<String, Vec<(String, GlobalScopeFn)>>,
     pub(crate) type_resolvers: HashMap<String, TypeResolverFn>,
@@ -237,6 +309,12 @@ impl fmt::Debug for Lighthouse {
             .field("models", &self.models)
             .finish_non_exhaustive()
     }
+}
+
+fn custom_scalar<'a>(document: &'a crate::schema::Document, name: &str) -> Option<&'a crate::schema::TypeDef> {
+    document.get(name).filter(|ty| {
+        matches!(ty.kind, crate::schema::Kind::Scalar) && !matches!(name, "Int" | "Float" | "String" | "Boolean" | "ID")
+    })
 }
 
 impl Lighthouse {
@@ -450,6 +528,65 @@ impl Lighthouse {
     {
         self.scalars.insert(name.into(), Arc::new(validate));
         self
+    }
+
+    /// Convert a custom scalar in both directions, see [`ScalarCodec`].
+    ///
+    /// `name` is the scalar's name or, with `@scalar(class: "...")`, the class with or without its namespace. The
+    /// codec replaces a [`scalar`](Self::scalar) check and the built-in date format of that scalar. Built-in
+    /// scalars such as `Int` cannot have a codec. A later registration with the same name replaces the earlier one.
+    #[must_use]
+    pub fn scalar_codec(mut self, name: impl Into<String>, codec: ScalarCodec) -> Self {
+        self.scalar_codecs.insert(name.into(), codec);
+        self
+    }
+
+    /// Use the codec registered as `codec` for the schema's scalar `scalar`. This wins over `@scalar(class: ...)`
+    /// and the scalar's own name. [`GraphQL::build`](crate::GraphQL::build) fails when either does not exist.
+    #[must_use]
+    pub fn scalar_alias(mut self, scalar: impl Into<String>, codec: impl Into<String>) -> Self {
+        self.scalar_aliases.insert(scalar.into(), codec.into());
+        self
+    }
+
+    /// The codec of a type. Called for every completed value, so schemas without codecs return at once.
+    pub(crate) fn codec_for(&self, document: &crate::schema::Document, name: &str) -> Option<&ScalarCodec> {
+        use crate::schema::HasDirectives;
+
+        if self.scalar_codecs.is_empty() {
+            return None;
+        }
+        let ty = custom_scalar(document, name)?;
+        if let Some(codec) = self.scalar_aliases.get(name) {
+            return self.scalar_codecs.get(codec);
+        }
+        let class = ty
+            .directive("scalar")
+            .and_then(|directive| directive.string("class"))
+            .unwrap_or(name);
+        self.scalar_codecs.get(class).or_else(|| {
+            self.scalar_codecs
+                .get(class.rsplit(['\\', '/', ':']).next().unwrap_or(class))
+        })
+    }
+
+    pub(crate) fn validate_scalar_aliases(
+        &self,
+        document: &crate::schema::Document,
+    ) -> std::result::Result<(), crate::SchemaError> {
+        for (name, codec) in &self.scalar_aliases {
+            if custom_scalar(document, name).is_none() {
+                return Err(crate::SchemaError::definition(format!(
+                    "Scalar alias [{name}] must name a declared custom scalar."
+                )));
+            }
+            if !self.scalar_codecs.contains_key(codec) {
+                return Err(crate::SchemaError::definition(format!(
+                    "No scalar codec [{codec}] is registered for alias [{name}]."
+                )));
+            }
+        }
+        Ok(())
     }
 
     /// Set the value a model type's rows hold in polymorphic `*_type` columns. The default is the model name in

@@ -83,7 +83,7 @@ impl LighthouseServer {
     }
 
     /// Run a GraphQL request in the application's context, outside HTTP, such as from a job or a command.
-    pub async fn execute(&self, request: impl Into<async_graphql::Request>, context: Context) -> Value {
+    pub async fn execute(&self, request: impl Into<crate::Request>, context: Context) -> Value {
         self.graphql.execute_json(request, context).await
     }
 }
@@ -102,11 +102,11 @@ struct Operation {
 }
 
 impl Operation {
-    fn into_request(self) -> async_graphql::Request {
-        let mut request = async_graphql::Request::new(self.query);
+    fn into_request(self) -> crate::Request {
+        let mut request = crate::Request::new(self.query);
 
         if let Some(Value::Object(variables)) = self.variables {
-            request = request.variables(async_graphql::Variables::from_json(Value::Object(variables)));
+            request = request.variables(variables.into());
         }
         if let Some(name) = self.operation_name.filter(|name| !name.is_empty()) {
             request = request.operation_name(name);

@@ -1,6 +1,6 @@
 laravel-lighthouse mirrors the schema directives, configuration keys and documented behavior of nuwave/lighthouse
 (https://github.com/nuwave/lighthouse), created by Christopher Moore and Benedikt Franke with many contributors.
-The implementation is native Rust. Lifecycle, directive/middleware and nullable-error test contracts are adapted from
+The implementation is native Rust. Lifecycle, directive/middleware, scalar and nullable-error test contracts are adapted from
 nuwave/lighthouse v6.72.5 (574cdcfe20331cb8bb8c3a82288a3d78f9656561); see tests/PORTS.md for exact
 methods, assertions and adaptation limits. The where-conditions handler test in tests/core.rs is adapted from
 nuwave/lighthouse v6.77.1 (66fcd2d85abd64891ffed227ab884c2ce174ed7f),

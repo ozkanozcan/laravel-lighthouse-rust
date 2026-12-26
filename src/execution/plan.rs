@@ -1,10 +1,9 @@
 //! Planning each field once, when the schema is built: which resolver runs, against which model, guarded how.
 
-use async_graphql::Value;
+use crate::schema::Value;
 use serde_json::Value as Json;
 
 use super::args::{has_builder_args, like_condition, parse_rules, where_condition, where_null_condition};
-use super::value::to_json;
 use crate::error::SchemaError;
 use crate::naming::{plural, singular, snake, table_for};
 use crate::query::{Aggregate, Condition, HasPivot, Order, QuerySpec};
@@ -258,6 +257,7 @@ pub(crate) struct FieldPlan {
     pub(crate) has_rules: bool,
     pub(crate) has_hash: bool,
     pub(crate) has_where_key: bool,
+    pub(crate) coerce_spread: bool,
     pub(crate) tracks_missing_variables: bool,
     /// The GraphQL type of the rows the field queries.
     pub(crate) model_type: String,
@@ -573,7 +573,7 @@ fn check_args(
             && let Some(handler) = super::args::where_handler(directive.args.get("handler"))
         {
             let name = match handler {
-                async_graphql::Value::String(name) if !name.is_empty() => name,
+                crate::schema::Value::String(name) if !name.is_empty() => name,
                 _ => {
                     return Err(SchemaError::definition(format!(
                         "{place}({}:): @whereConditions(handler:) must be a non-empty string.",
@@ -935,7 +935,12 @@ pub(crate) fn plan_field(
                         format!("@{} on a field needs a `key`.", directive.name),
                     ));
                 };
-                let value = directive.args.get("value").cloned().map(to_json).unwrap_or(Json::Null);
+                let value = directive
+                    .args
+                    .get("value")
+                    .cloned()
+                    .map(crate::schema::Value::into_json)
+                    .unwrap_or(Json::Null);
                 let condition = match directive.name.as_str() {
                     "eq" => Some(Condition::eq(column, value)),
                     "like" => like_condition(column.to_owned(), directive.string("template"), &value),
@@ -1020,7 +1025,11 @@ pub(crate) fn plan_field(
         .filter_map(|directive| {
             Some((
                 directive.string("method")?.to_owned(),
-                directive.args.get("value").cloned().map_or(Json::Null, to_json),
+                directive
+                    .args
+                    .get("value")
+                    .cloned()
+                    .map_or(Json::Null, crate::schema::Value::into_json),
             ))
         })
         .collect();
@@ -1167,7 +1176,9 @@ pub(crate) fn plan_field(
 
     let simple = middleware.is_empty()
         && matches!(resolver, Resolver::Attribute(_))
+        && !has_rules
         && validator.is_none()
+        && !super::input::needed(document, lighthouse, &field.args)
         && guards.is_none()
         && cans.is_empty()
         && throttle.is_none()
@@ -1210,7 +1221,15 @@ pub(crate) fn plan_field(
             | Resolver::MorphTo(_)
     );
     let has_where_key = where_key && (model_read || deletes);
-    let tracks_missing_variables = has_where_key || (model_read && field.args.iter().any(super::args::tracks_omission));
+    let tracks_missing_variables = has_where_key
+        || (model_read && field.args.iter().any(super::args::tracks_omission))
+        // Only the arguments that the client sent may select rows to modify.
+        || deletes;
+
+    // Keyed fields already coerce their inputs recursively.
+    let coerce_spread = !has_where_key
+        && (model_read || (ty.name == "Query" && matches!(resolver, Resolver::Custom(_))))
+        && field.args.iter().any(|arg| arg.has_directive("spread"));
 
     Ok(FieldPlan {
         argument_builders,
@@ -1254,6 +1273,7 @@ pub(crate) fn plan_field(
         has_rules,
         has_hash,
         has_where_key,
+        coerce_spread,
         tracks_missing_variables,
     })
 }

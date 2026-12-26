@@ -1,9 +1,9 @@
 //! Validate information that map-based owned schema nodes cannot retain.
 use std::collections::HashSet;
 
-use async_graphql::parser::{
-    Positioned,
-    types::{ConstDirective, FieldDefinition, InputValueDefinition, ServiceDocument, TypeKind, TypeSystemDefinition},
+use crate::engine::Positioned;
+use crate::engine::parser::types::{
+    ConstDirective, FieldDefinition, InputValueDefinition, ServiceDocument, TypeKind, TypeSystemDefinition,
 };
 
 use crate::SchemaError;

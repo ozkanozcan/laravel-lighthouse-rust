@@ -267,7 +267,7 @@ fn validate_locations(
     definition: &DirectiveDefinition,
     behavior: &Behavior,
 ) -> std::result::Result<(), SchemaError> {
-    use async_graphql::parser::types::DirectiveLocation as L;
+    use super::DirectiveLocation as L;
     if matches!(behavior, Behavior::Metadata)
         && definition.locations.iter().any(|location| {
             !matches!(
@@ -361,8 +361,34 @@ fn same_contract(left: &DirectiveDefinition, right: &DirectiveDefinition) -> boo
     } = left;
     *name == right.name
         && *description == right.description
-        && *args == right.args
+        && args.len() == right.args.len()
+        && args
+            .iter()
+            .zip(&right.args)
+            .all(|(left, right)| same_argument(left, right))
         && *repeatable == right.repeatable
         && locations.len() == right.locations.len()
         && locations.iter().all(|location| right.locations.contains(location))
+}
+
+// Contracts treat an enum name and a string of the same spelling as one value.
+fn same_argument(left: &super::InputValueDef, right: &super::InputValueDef) -> bool {
+    fn normalize(value: &mut super::Value) {
+        match value {
+            super::Value::Enum(name) => *value = super::Value::String(std::mem::take(name)),
+            super::Value::List(items) => items.iter_mut().for_each(normalize),
+            super::Value::Object(fields) => fields.values_mut().for_each(normalize),
+            _ => {}
+        }
+    }
+    fn normalized(argument: &super::InputValueDef) -> super::InputValueDef {
+        let mut argument = argument.clone();
+        argument.default.iter_mut().for_each(normalize);
+        for directive in &mut argument.directives {
+            directive.args.values_mut().for_each(normalize);
+        }
+        argument
+    }
+
+    normalized(left) == normalized(right)
 }

@@ -62,9 +62,7 @@ pub async fn print_schema(
         }
 
         let context = Context::new(std::sync::Arc::clone(&server.source));
-        let result = server
-            .execute(async_graphql::Request::new(INTROSPECTION), context)
-            .await;
+        let result = server.execute(crate::Request::new(INTROSPECTION), context).await;
         (serde_json::to_string_pretty(&result).unwrap_or_default(), "json")
     } else if sort {
         (server.schema().sdl_sorted(), "graphql")

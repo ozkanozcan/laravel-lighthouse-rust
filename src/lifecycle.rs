@@ -101,7 +101,7 @@ pub struct ExtensionResponse {
     /// Response extension key.
     pub key: String,
     /// Arbitrarily shaped extension content (including explicit GraphQL null).
-    pub content: async_graphql::Value,
+    pub content: serde_json::Value,
 }
 
 /// The manipulated result just before returning to the caller.
@@ -279,8 +279,7 @@ fn append_error(response: &mut Response, error: crate::Error, debug: bool) {
     if let crate::Error::Internal(message) = &error {
         tracing::error!(error = %message, "lighthouse: lifecycle hook failed");
     }
-    let error = error.to_graphql(debug);
-    let mut server_error = async_graphql::ServerError::new(error.message, None);
-    server_error.extensions = error.extensions;
-    response.errors.push(server_error);
+    response
+        .errors
+        .push(crate::engine::unlocated_error(error.to_graphql(debug)));
 }

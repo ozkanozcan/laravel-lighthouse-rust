@@ -100,7 +100,7 @@ let graphql = GraphQL::build(
 Stage order is start → complexity/engine validation and execution → extension contributions → result mutation →
 end. Within a stage, factory order then callback registration order applies. Later duplicate extension keys win;
 `None` contributes nothing, while explicit null is retained. Parse rejection creates no hooks. Complexity uses
-`Request::parsed_query`, selected operation name and variable defaults, not potentially mismatching source text.
+the parsed query document, the selected operation name and variable defaults.
 
 Start/extension/result errors stop later non-final callbacks. All constructed end callbacks are attempted once;
 errors append after existing primary errors, followed by end errors in order. Successful contributions and prior
@@ -110,9 +110,71 @@ resolver/callback effects are not rolled back; callers own deadlines, idempotenc
 
 See [`lifecycle` rustdoc](https://docs.rs/laravel-lighthouse/latest/laravel_lighthouse/lifecycle/) for event types
 and [`tests/PORTS.md`](tests/PORTS.md) for test provenance. Executable custom directives use the separate
-[registration API](#executable-directives-and-field-middleware). Hooks add no directional scalar codecs,
+[registration API](#executable-directives-and-field-middleware). Hooks add no [scalar codecs](#scalar-codecs),
 automatic document cache or subscription support. Existing field-result `@cache`,
 authorization and native mutation transaction ownership remain unchanged; Subscription roots are still rejected.
+
+## Scalar codecs
+
+A scalar codec converts a custom scalar between its GraphQL form and the value your code works with. `parse` runs on
+input, `serialize` runs on output. Use [`Lighthouse::scalar`](https://docs.rs/laravel-lighthouse/latest/laravel_lighthouse/struct.Lighthouse.html#method.scalar)
+when you only need to accept or reject input.
+
+This codec takes and returns amounts such as `"12.50"`, while resolvers and the database see the integer `1250`:
+
+```rust
+use laravel_lighthouse::schema::Value;
+use laravel_lighthouse::{Error, Lighthouse, ScalarCodec};
+use serde_json::json;
+
+fn parse_money(value: &Value) -> Option<u64> {
+    let Value::String(text) = value else { return None };
+    let (units, cents) = text.split_once('.')?;
+    (cents.len() == 2).then(|| format!("{units}{cents}").parse().ok())?
+}
+
+let money = ScalarCodec::new(
+    |value| {
+        parse_money(value)
+            .map(|cents| json!(cents))
+            .ok_or_else(|| Error::client("Expected an amount like 12.50."))
+    },
+    |stored| {
+        let cents = stored.as_u64().ok_or_else(|| Error::internal("The amount is not an integer."))?;
+        Ok(Value::String(format!("{}.{:02}", cents / 100, cents % 100)))
+    },
+);
+
+let lighthouse = Lighthouse::new()
+    .schema_sdl("scalar Money type Product { id: ID! price: Money! } type Query { products: [Product!]! @all }")
+    .scalar_codec("Money", money);
+```
+
+The name is the scalar's name, or the class in `@scalar(class: "...")` with or without its namespace. To share one
+codec between scalars, add `.scalar_alias("Price", "Money")` for each of them. A codec replaces the `scalar` check and
+the built-in date format of its scalar. `Int`, `Float`, `String`, `Boolean` and `ID` cannot have a codec.
+
+**Input.** `parse` runs once for each value of the scalar in a field's arguments, also inside lists and input objects.
+It runs after `@guard` and `@throttle` and before validation, `@can*` and the resolver. Enum values and strings
+arrive as different `Value` variants. `@trim`, `@convertEmptyStringsToNull` and the matching settings run after
+`parse`, so they still change a string that `parse` returns.
+
+**Defaults.** A codec does not change which defaults apply. A default that applies without a codec is parsed like a
+value the client sent. A default that does not apply, such as an omitted input field in an `@update`, stays absent.
+
+**Output.** `serialize` runs for each value of the scalar in the response, whether it comes from a resolver or a
+database column.
+
+**Null.** Neither function is called for `null`.
+
+**Errors.** When `parse` fails, the field's resolver does not run and the field returns the error. When `serialize`
+fails, that value becomes `null` and the error has its path, including the list index. If the value is non-null, the
+nearest nullable parent becomes `null`. Clients see the message of `Error::client` and the messages of
+`Error::validation`. They see `Error::internal` as "Internal server error" unless `LIGHTHOUSE_DEBUG` is on.
+
+Both functions are synchronous and can run for several requests at once, so they must not block. See
+[`ScalarCodec`](https://docs.rs/laravel-lighthouse/latest/laravel_lighthouse/struct.ScalarCodec.html) for the full
+contract.
 
 ## Configuration
 
@@ -540,7 +602,7 @@ See [`examples/plain.rs`](examples/plain.rs).
 | `laravel` | yes | The integration: provider, route, data source, auth, validation, commands, test helpers |
 | `sqlite` | yes | SQLite backend on `laravel-rust` |
 | `postgres` | no | PostgreSQL backend |
-| `mysql` | no | MySQL backend |
+| `mysql` | no | MySQL and MariaDB backend |
 | `search` | yes | `@search` through the framework's model search |
 
 `default-features = false, features = ["postgres"]` builds for PostgreSQL only.
@@ -591,6 +653,8 @@ Use `ids: [ID!]! @whereKey` to require the argument in the schema.
 Deletes and restores also support a plain ID argument or a filtered selection without `@whereKey`.
 An order, a limit or an empty condition group alone cannot identify the rows to change. If a limit
 is supplied, it caps the write itself. Row-level authorization and the write use the same selection.
+Only arguments that the client sends, or that `@inject` sets, select rows. Defaults of filters and limits
+narrow that selection.
 
 A soft-deleting table is one with a `deleted_at` column (or a registered model with a `deleted_at` field). Morph
 type columns hold each model's morph value: `Model::META.morph` for registered models (`post`), the snake case model
@@ -629,10 +693,42 @@ For example, `comments: [Comment!]! @morphMany(type: PAGINATOR)` returns a `Comm
 `CommentSimplePaginator` and `CONNECTION` a `CommentConnection`. Omitting `type` keeps the plain list.
 Unknown pagination types fail at schema build time.
 
-On SQLite, all six directives can batch up to 1,000 parent keys with the same filters, ordering and page.
+All six directives can batch up to 1,000 parent keys with the same filters, ordering and page on
+SQLite, MySQL 8.4 and MariaDB 11.4. Other server versions keep the per-parent queries.
 Each parent gets its own slice. A page past the end still reports the parent's total. `SIMPLE` uses
 one extra row to detect the next page. Small groups and requests inside a Laravel transaction keep
 the per-parent queries. Transactional reads stay in the calling task.
+Set `LIGHTHOUSE_BATCHLOAD_RELATIONS=false` to load each parent separately.
+
+#### MySQL and MariaDB
+
+Use the `mysql` feature and the matching connection URL (`mysql://` or `mariadb://`). Order the
+relation explicitly by the related table's single integer primary key, ascending or descending.
+This example uses `posts.id` as the primary key and an integer `posts.user_id`.
+
+```graphql
+type User {
+    id: ID!
+    posts: [Post!]! @hasMany(type: PAGINATOR) @orderBy(column: "id", direction: DESC)
+}
+```
+
+For `@hasMany` and `@morphMany`, an index starting with the foreign key lets the adapter combine
+limited per-parent lookups with `UNION ALL`. It can split a large group across up to four pooled
+connections. `SIMPLE` skips the counts. Without that index, the adapter ranks the matching keys
+with a window function before fetching the visible models.
+
+For pivot and through relations, the adapter ranks matching links. Repeated links count separately.
+If their order affects a page, the original queries recover that parent's pivot attributes.
+For an indexed through key, a bounded probe keeps the original queries when the group averages
+more than 100 matches per parent. In that case ranking all matches can cost more than the saved reads.
+
+Each group needs a metadata read. Batching requires base tables and integer lookup and join columns.
+Scopes, soft deletes and simple scalar comparisons, `IN` and null checks apply before paging.
+Unordered requests, other sort orders, JSON filters, text keys, separate read/write endpoints and
+unsupported layouts keep the original queries. A zero page size also keeps the original behavior.
+
+#### SQLite
 
 For `@hasMany` and `@morphMany`, index the foreign key followed by the sort columns. The adapter
 checks the current table and indexes once per batch. Indexed lookups can use up to eight page queries,
@@ -663,8 +759,9 @@ through batches rank all matching links before paging, which can be slower than 
 queries for parents with thousands of matches.
 
 Views, tables without an accessible rowid and tables with virtual generated columns also use the
-original queries. Fewer queries do not always mean lower latency. Set `LIGHTHOUSE_BATCHLOAD_RELATIONS=false`
-to load each parent separately.
+original queries. Fewer queries do not always mean lower latency.
+
+#### Custom data sources
 
 Custom data sources can implement `DataSource::select_partitioned` for direct relations and
 `DataSource::select_partitioned_via` for pivot or through relations independently. Both default to
@@ -830,9 +927,13 @@ Uploads follow the GraphQL multipart request specification: declare
   the model in a `@field` resolver, as in `createNote(title: String!): Note! @field(resolver: "CreateNote")` with
   `.resolver("CreateNote", |info| async move { ... Note::create().title(title).await ... })`.
 - `@hasOneThrough` and `@hasManyThrough` need the `through` model; irregular morph names need `morphName`.
+- On `@delete`, `@restore` and `@forceDelete` without `@whereKey`, a default never selects rows. Lighthouse deletes
+  the rows that match a default filter when the client sends no arguments, and ignores a plain ID next to such a filter.
 - `@find` needs at least one argument with a query directive (`@eq`, `@whereKey`, ...).
 - Plain relations are batched by default. The framework can batch [paginated relations](#paginated-relations)
-  on SQLite and loads unsupported queries separately for each parent.
+  on SQLite, MySQL 8.4 and MariaDB 11.4 and loads unsupported queries separately for each parent.
+- A negative page size on a paginated relation is reported for every parent, at that parent's path. Lighthouse
+  reports it once, at the first parent.
 - `@guard` checks the one user type you register; the `with` guard names are reported, not selected.
 - `@throttle(name:)` (named limiters) is not supported. `@upload` ignores `public`, and a multipart request carries at
   most ten files, named `0` to `9`. Nested mutations do not create through relations or `@morphTo` targets.
@@ -881,7 +982,8 @@ Selected PHP-to-Rust adaptations are listed in `tests/PORTS.md`.
 [CI](.github/workflows/ci.yml) runs on pull requests, pushes to `main` and manual dispatches.
 Four Ubuntu jobs check, lint and test the core (`--no-default-features`) and default features on Rust
 1.99.0 (MSRV) and stable. Stable also checks formatting and runs normal package verification. Two
-additional stable jobs compile the PostgreSQL and MySQL adapters; they do not run those databases.
+additional stable jobs compile the PostgreSQL and MySQL adapters. Two service jobs compare paginated
+relations with batching on and off against MySQL 8.4 and MariaDB 11.4 and check the number of reads.
 
 The repository tracks Cargo-generated `Cargo.lock` for reproducible contributor and CI builds.
 Update it with dependency changes and review the resulting graph; it does not pin downstream users.
@@ -906,6 +1008,14 @@ cargo package --locked
 Packaging includes Cargo's pristine-source build verification; it does not publish the crate. CI uses
 read-only repository contents access, no persisted checkout credentials, and each hosted job's default
 target directory. GitHub owns hosted-runner disposal.
+
+To run the optional database tests, start with a fresh disposable database named `lighthouse_test`.
+The tests create and alter fixture tables. Set `LIGHTHOUSE_MYSQL_TEST_URL` to the test connection,
+using `mysql://` for MySQL or `mariadb://` for MariaDB. Run once per server.
+
+```sh
+cargo test --locked --no-default-features --features mysql --test mysql_pagination -- --ignored --test-threads=1
+```
 
 ## OzSuite packages
 

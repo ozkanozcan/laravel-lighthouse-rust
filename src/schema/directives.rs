@@ -426,7 +426,7 @@ fn validate_null_filter(directive: &Directive, location: Location, place: &str) 
     let issue = match location {
         Location::Field if directive.bool("value").is_none() => Some("requires a boolean `value`"),
         Location::Field => match directive.args.get("key") {
-            Some(async_graphql::Value::String(key)) if !key.trim().is_empty() => None,
+            Some(super::Value::String(key)) if !key.trim().is_empty() => None,
             Some(_) => Some("requires `key` to be a non-empty string"),
             None => None,
         },
@@ -452,7 +452,7 @@ fn check_with_location(
     place: &str,
     document: &Document,
     stage: ValidationStage<'_>,
-    declared_location: Option<async_graphql::parser::types::DirectiveLocation>,
+    declared_location: Option<super::DirectiveLocation>,
 ) -> Result<(), SchemaError> {
     if directive.name == "lighthouseNodeField" {
         return Err(SchemaError::definition(format!(
@@ -468,7 +468,7 @@ fn check_with_location(
     if matches!(directive.name.as_str(), "upsert" | "upsertMany")
         && let Some(columns) = directive.args.get("identifyingColumns")
     {
-        use async_graphql::Value;
+        use super::Value;
 
         let valid = match columns {
             Value::Null | Value::String(_) => true,
@@ -490,7 +490,7 @@ fn check_with_location(
     }
 
     if document.registered_directives.contains(&directive.name) {
-        use async_graphql::parser::types::DirectiveLocation as L;
+        use super::DirectiveLocation as L;
         let declared_location = declared_location.unwrap_or(match location {
             Location::Field => L::FieldDefinition,
             Location::Argument => L::ArgumentDefinition,
@@ -670,9 +670,9 @@ fn check_constants(directives: &[Directive], place: &str, document: &Document) -
     Ok(())
 }
 
-pub(crate) fn valid_constant(document: &Document, ty: &super::document::Ty, value: &async_graphql::Value) -> bool {
+pub(crate) fn valid_constant(document: &Document, ty: &super::document::Ty, value: &super::Value) -> bool {
+    use super::Value as V;
     use super::document::Ty;
-    use async_graphql::Value as V;
     if value == &V::Null {
         return !ty.is_non_null();
     }
@@ -818,8 +818,7 @@ fn validate_document(document: &Document, stage: ValidationStage<'_>) -> Result<
         };
 
         for directive in ty.directives() {
-            let enum_location =
-                matches!(ty.kind, Kind::Enum { .. }).then_some(async_graphql::parser::types::DirectiveLocation::Enum);
+            let enum_location = matches!(ty.kind, Kind::Enum { .. }).then_some(super::DirectiveLocation::Enum);
             check_with_location(
                 directive,
                 location,

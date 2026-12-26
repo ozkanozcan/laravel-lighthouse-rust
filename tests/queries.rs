@@ -997,6 +997,103 @@ async fn omitted_filter_variables_differ_from_explicit_null() {
 }
 
 #[laravel::test]
+async fn spread_input_field_defaults_apply_only_when_the_field_is_omitted() {
+    let schema = common::lighthouse().schema_sdl(
+        r#"
+        type Query {
+            posts(filter: PostFilter @spread): [Post!]! @all @orderBy(column: "id")
+            ranked(filter: Ranking = {} @spread): [Post!]! @all @orderBy(column: "id")
+        }
+        input PostFilter { body: String = "Borrow wisely" @eq }
+        input Ranking { votes: Votes = {min: 20} @spread }
+        input Votes { min: Int = 10 @builder(method: "minVotes") }
+        type Post { id: ID! }
+        "#,
+    );
+    let provider = laravel_lighthouse::LighthouseServiceProvider::new(schema).model::<common::Post>();
+    let app = common::app_from(common::configure_with(provider)).await;
+    let query = r#"query ($body: String, $filter: PostFilter) {
+        missingArgument: posts { id }
+        emptyObject: posts(filter: {}) { id }
+        missingFieldVariable: posts(filter: {body: $body}) { id }
+        objectVariable: posts(filter: $filter) { id }
+        explicitNull: posts(filter: {body: null}) { id }
+        concreteValue: posts(filter: {body: "Schemas"}) { id }
+    }"#;
+
+    let response = app.graphql_with(query, json!({ "filter": {} })).await;
+    response.assert_graphql_ok();
+    assert_eq!(ids(&response, "data.missingArgument"), ["1", "2", "3", "4"]);
+    assert_eq!(ids(&response, "data.emptyObject"), ["1"]);
+    assert_eq!(ids(&response, "data.missingFieldVariable"), ["1"]);
+    assert_eq!(ids(&response, "data.objectVariable"), ["1"]);
+    assert_eq!(ids(&response, "data.explicitNull"), ["2"]);
+    assert_eq!(ids(&response, "data.concreteValue"), ["3"]);
+
+    let response = app
+        .graphql_with(
+            "query ($votes: Votes, $min: Int, $override: Int = 5) {
+                argumentDefault: ranked { id }
+                omittedObject: ranked(filter: {votes: $votes}) { id }
+                omittedField: ranked(filter: {votes: {min: $min}}) { id }
+                operationDefault: ranked(filter: {votes: {min: $override}}) { id }
+                explicitNull: ranked(filter: {votes: null}) { id }
+            }",
+            json!({}),
+        )
+        .await;
+    response.assert_graphql_ok();
+    assert_eq!(ids(&response, "data.argumentDefault"), ["3"]);
+    assert_eq!(ids(&response, "data.omittedObject"), ["3"]);
+    assert_eq!(ids(&response, "data.omittedField"), ["1", "3"]);
+    assert_eq!(ids(&response, "data.operationDefault"), ["1", "2", "3"]);
+    assert_eq!(ids(&response, "data.explicitNull"), ["1", "2", "3", "4"]);
+}
+
+#[laravel::test]
+async fn cached_spread_defaults_respect_direct_filters_even_when_dropped() {
+    let schema = common::lighthouse().schema_sdl(
+        r#"
+        input Filter { status: String = "draft" @rules(apply: ["required"]) @eq @drop }
+        type Query {
+            posts(status: String @eq, filter: Filter @spread, extra: Filter @spread): [Post!]!
+                @all @orderBy(column: "id") @cache
+        }
+        type Post { id: ID! }
+        "#,
+    );
+    let provider = laravel_lighthouse::LighthouseServiceProvider::new(schema).model::<common::Post>();
+    let app = common::app_from(common::configure_with(provider)).await;
+
+    let all = app.graphql("{ posts { id } }").await;
+    all.assert_graphql_ok();
+    assert_eq!(ids(&all, "data.posts"), ["1", "2", "3", "4"]);
+
+    let drafts = app.graphql("{ posts(filter: {}) { id } }").await;
+    drafts.assert_graphql_ok();
+    assert_eq!(ids(&drafts, "data.posts"), ["2", "4"]);
+
+    let published = app
+        .graphql(r#"{ posts(status: "published", filter: {}) { id } }"#)
+        .await;
+    published.assert_graphql_ok();
+    assert_eq!(ids(&published, "data.posts"), ["1", "3"]);
+
+    let supplied = app
+        .graphql(r#"{ posts(filter: {}, extra: {status: "published"}) { id } }"#)
+        .await;
+    supplied.assert_graphql_ok();
+    assert_eq!(ids(&supplied, "data.posts"), ["1", "3"]);
+
+    // The default in extra must not displace either explicit constraint.
+    let conflicting = app
+        .graphql(r#"{ posts(status: "published", filter: {status: "draft"}, extra: {}) { id } }"#)
+        .await;
+    conflicting.assert_graphql_ok();
+    assert!(ids(&conflicting, "data.posts").is_empty());
+}
+
+#[laravel::test]
 async fn omitted_builder_variables_preserve_schema_defaults_and_explicit_null() {
     let schema = common::lighthouse().schema_sdl(
         r#"
@@ -1198,8 +1295,10 @@ async fn omitted_variable_inside_a_supplied_builder_input_keeps_the_nullable_fie
         .schema_sdl(
             r#"
             input Filter { body: String = null }
+            input Options { filter: Filter @builder(method: "byBody") }
             type Query {
                 posts(filter: Filter = {body: "Borrow wisely"} @builder(method: "byBody")): [Post!]! @all
+                wrapped(options: Options @spread): [Post!]! @all
             }
             type Post { id: ID! }
             "#,
@@ -1208,12 +1307,16 @@ async fn omitted_variable_inside_a_supplied_builder_input_keeps_the_nullable_fie
     let app = common::app_from(common::configure_with(provider)).await;
 
     app.graphql_with(
-        "query ($body: String) { posts(filter: {body: $body}) { id } }",
+        "query ($body: String) {
+            posts(filter: {body: $body}) { id }
+            wrapped(options: {filter: {body: $body}}) { id }
+        }",
         json!({}),
     )
     .await
     .assert_graphql_ok()
-    .assert_json_path("data.posts", json!([{ "id": "2" }]));
+    .assert_json_path("data.posts", json!([{ "id": "2" }]))
+    .assert_json_path("data.wrapped", json!([{ "id": "2" }]));
 }
 
 #[laravel::test]

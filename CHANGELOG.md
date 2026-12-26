@@ -8,6 +8,54 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- Ordered paginated relations can batch on MySQL 8.4 and MariaDB 11.4 in all three pagination modes.
+  See [paginated relations](README.md#paginated-relations) for the supported keys, ordering and fallbacks.
+
+### Changed
+
+- SQLite can use an index for unfiltered `@hasManyThrough` paginator and connection pages ordered by
+  the related integer primary key, avoiding a full ranking of every parent's matches.
+
+### Thanks
+
+- [@paulfbusch](https://github.com/paulfbusch) for batched relation pages on MySQL and MariaDB
+  ([#105](https://github.com/ozkanozcan/laravel-lighthouse-rust/pull/105)).
+
+## [0.15.1] - 2026-12-26
+
+### Fixed
+
+- `@forceDelete` keeps `@trashed` values set in `@spread` object defaults, including nested defaults and
+  omitted variables. With `options: Visibility = {trashed: ONLY} @spread`, omitting the input variable could
+  permanently delete active rows.
+- On `@delete`, `@restore` and `@forceDelete` without `@whereKey`, defaults of conditions and limits only narrow
+  the rows that the client's own arguments select. This differs from PHP Lighthouse in two cases: a mutation called
+  without a filter changes nothing even if a default could select rows, and a default filter no longer replaces a
+  plain ID argument. A plain ID also restricts a mutation with `@whereAuth`, which used to ignore it.
+
+### Added
+
+- `Request` implements `Serialize` and `From<&String>`, and `Response`, `ResponseError`, `Location` and
+  `PathSegment` implement `Deserialize`. These conversions existed before 0.15.0 through the engine types. A
+  deserialized error needs a `message`; `data`, `locations` and `path` may be missing.
+
+### Changed
+
+- `GraphQL::execute_json` moves the response data into the JSON body instead of copying it.
+
+### Thanks
+
+- [@paulfbusch](https://github.com/paulfbusch) for the request and response conversions
+  ([#102](https://github.com/ozkanozcan/laravel-lighthouse-rust/pull/102)), the lighter `execute_json`
+  ([#101](https://github.com/ozkanozcan/laravel-lighthouse-rust/pull/101)), and the `@forceDelete` visibility defaults
+  ([#103](https://github.com/ozkanozcan/laravel-lighthouse-rust/pull/103)).
+- [@AKurmaleev](https://github.com/AKurmaleev) for the subscription admission tests
+  ([#99](https://github.com/ozkanozcan/laravel-lighthouse-rust/pull/99)).
+
+## [0.15.0] - 2026-12-26
+
+### Added
+
 - On SQLite, paginated `@morphMany`, `@belongsToMany`, `@hasManyThrough`, `@morphToMany` and `@morphedByMany`
   fields can batch their pages and totals across parents, like `@hasMany`. A parent whose page cannot be batched
   safely is loaded separately. When parents each have thousands of matching rows, a batched `PAGINATOR` or
@@ -18,11 +66,27 @@ All notable changes to this project are documented here. The format follows
 - `ResolveInfo::enhance_builder` runs operators registered with `Lighthouse::where_operator` at non-relation
   `@whereConditions` leaves. Such a field used to fail with an internal error. The callback may return scalar
   comparisons and `All`/`Any` groups on model columns; `Not`, raw text and table-qualified columns are rejected.
+- `Lighthouse::scalar_codec` converts a custom scalar in both directions: `ScalarCodec::new(parse, serialize)`
+  parses arguments before validation and serializes values in the response. `Lighthouse::scalar_alias` lets
+  several scalars share a codec. Schemas without a codec behave as before.
 
 ### Changed
 
-- SQLite can use an index for unfiltered `@hasManyThrough` paginator and connection pages ordered by
-  the related integer primary key, avoiding a full ranking of every parent's matches.
+- **Breaking:** the public API no longer contains async-graphql types (step 1 of #74). To migrate:
+  - `Request`, `Response` and `Variables` are this crate's own types, still exported from the crate root.
+    `Request::new(query).variables(...).operation_name(...)` and `Variables::from_json` work as before.
+    `Response::data` is a `serde_json::Value`, `Response::extensions` a `serde_json::Map` and `Response::errors` a
+    list of `ResponseError` with `message`, `locations`, `path` and `extensions`. The serialized JSON is unchanged.
+  - Replace `async_graphql::value!` and `async_graphql::Value` on responses and in
+    `lifecycle::ExtensionResponse::content` with `serde_json::json!` and `serde_json::Value`.
+  - `schema::Directive::args`, `Directive::arg` and `InputValueDef::default` use `schema::Value`. It has the
+    variants `Null`, `Number`, `String`, `Boolean`, `Enum`, `List` and `Object`; enum names are `String`s, and
+    `Value::from_json` and `into_json` convert from and to JSON.
+  - `schema::DirectiveDefinition::locations` uses `schema::DirectiveLocation`, with the same variant names.
+  - `Request` no longer accepts a parsed query, request data, or the per-request introspection switches, and
+    `Response` has no HTTP headers or cache control. `Error::to_graphql` is private.
+- `serde_json` is built with `preserve_order`, also without the `laravel` feature, so response fields keep the
+  order of the selection.
 - A model `@aggregate(function: SUM)` with no matching rows returns `0`, as PHP Lighthouse does. An empty
   relation sum still returns `null`.
 - With `first: 0`, a paginator or connection reports `lastPage: 0` and echoes the requested `currentPage`.
@@ -37,12 +101,30 @@ All notable changes to this project are documented here. The format follows
 - An omitted variable now takes the schema default on `@orderBy`, `@trashed`, `@search`, `@whereJsonContains`,
   `@builder`, `@whereConditions` and `@whereHasConditions` when the variable supplies the whole argument. A
   `@trashed` default of `WITH` or `ONLY` therefore applies to such a read.
+- Argument rules on attribute fields without a resolver directive are now enforced, and `@rules` and input
+  `@validator` now reach inputs in nested lists such as `[[Input]]`. Requests that passed before can now fail
+  validation.
+- `@forceDelete` keeps a `@trashed` argument's default when its variable is omitted, and keeps every `@trashed`
+  restriction, also with `SoftDeletingScope` disabled. It could permanently delete rows the filter excluded.
+- `@forceDelete` applies a `@trashed` default declared inside a `@spread` input, also in nested spreads and when
+  the input or the field comes from an omitted variable. With `options: {}` and a `WITHOUT` default it permanently
+  deleted the soft-deleted rows as well.
+- Input field defaults now apply through `@spread` on model reads and custom root queries, so `filter: {}` no
+  longer returns unfiltered rows. Explicit `null` is kept, and a supplied argument wins over a default with the
+  same name.
+- On SQLite, an indexed `SIMPLE` page of `@hasManyThrough`, `@belongsToMany` and the morph-to-many relations no
+  longer fails with "too many SQL variables" when a parent has more related keys than one statement can bind
+  (32,766). The keys are passed as one JSON value.
 
 ### Thanks
 
 - [@paulfbusch](https://github.com/paulfbusch) for batching the remaining paginated relations ([#80](https://github.com/ozkanozcan/laravel-lighthouse-rust/pull/80)), the
-  schema defaults ([#79](https://github.com/ozkanozcan/laravel-lighthouse-rust/pull/79)), the empty sum ([#78](https://github.com/ozkanozcan/laravel-lighthouse-rust/pull/78)) and 61 more PHP Lighthouse comparisons ([#81](https://github.com/ozkanozcan/laravel-lighthouse-rust/pull/81)).
-- [@AKurmaleev](https://github.com/AKurmaleev) for registered operators in `enhance_builder` ([#77](https://github.com/ozkanozcan/laravel-lighthouse-rust/pull/77)).
+  schema defaults ([#79](https://github.com/ozkanozcan/laravel-lighthouse-rust/pull/79)), the empty sum ([#78](https://github.com/ozkanozcan/laravel-lighthouse-rust/pull/78)), 61 more PHP Lighthouse comparisons ([#81](https://github.com/ozkanozcan/laravel-lighthouse-rust/pull/81)), the `@forceDelete` filters ([#83](https://github.com/ozkanozcan/laravel-lighthouse-rust/pull/83)), the `@spread`
+  defaults ([#84](https://github.com/ozkanozcan/laravel-lighthouse-rust/pull/84)) and the SQLite binding limit
+  ([#97](https://github.com/ozkanozcan/laravel-lighthouse-rust/pull/97)).
+- [@AKurmaleev](https://github.com/AKurmaleev) for registered operators in `enhance_builder` ([#77](https://github.com/ozkanozcan/laravel-lighthouse-rust/pull/77)), nested input
+  validation ([#85](https://github.com/ozkanozcan/laravel-lighthouse-rust/pull/85)), scalar codecs ([#95](https://github.com/ozkanozcan/laravel-lighthouse-rust/pull/95)) and seven new test files ([#86](https://github.com/ozkanozcan/laravel-lighthouse-rust/pull/86), [#87](https://github.com/ozkanozcan/laravel-lighthouse-rust/pull/87), [#88](https://github.com/ozkanozcan/laravel-lighthouse-rust/pull/88),
+  [#89](https://github.com/ozkanozcan/laravel-lighthouse-rust/pull/89), [#90](https://github.com/ozkanozcan/laravel-lighthouse-rust/pull/90), [#91](https://github.com/ozkanozcan/laravel-lighthouse-rust/pull/91), [#92](https://github.com/ozkanozcan/laravel-lighthouse-rust/pull/92)).
 
 ## [0.14.0] - 2026-12-25
 

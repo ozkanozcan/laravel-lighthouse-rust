@@ -64,9 +64,11 @@ pub(crate) async fn key(
         key.push(':');
         key.push_str(&serde_json::to_string(args).map_err(Error::internal)?);
     }
-    // Ignore entries stored before key filters were part of the cache identity.
+    // Ignore entries stored before these filters were part of the cache identity.
     if plan.has_where_key {
         key.push_str(":whereKey");
+    } else if plan.coerce_spread {
+        key.push_str(":spread");
     }
     if cache.private {
         let user = context
@@ -106,7 +108,11 @@ pub(crate) async fn clear(
         return Ok(());
     };
 
-    let id_source = directive.args.get("idSource").cloned().map(super::value::to_json);
+    let id_source = directive
+        .args
+        .get("idSource")
+        .cloned()
+        .map(crate::schema::Value::into_json);
     let ids: Vec<String> = match &id_source {
         None | Some(Json::Null) => Vec::new(),
         Some(source) => {

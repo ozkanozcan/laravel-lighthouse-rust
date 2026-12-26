@@ -99,7 +99,7 @@ fn test_convert_directive_from_node_to_executable() {
     assert_eq!(definition.description.as_deref(), Some("foo description"));
     assert_eq!(
         definition.locations,
-        [async_graphql::parser::types::DirectiveLocation::Object]
+        [laravel_lighthouse::schema::DirectiveLocation::Object]
     );
     assert_eq!(definition.args.len(), 1);
     assert_eq!(definition.args[0].name, "baz");
@@ -861,11 +861,11 @@ fn parser_retains_keyword_text_in_comments_and_strings() {
     assert_eq!(doc.directive_definitions["a"].description.as_deref(), Some("unicode λ"));
     assert_eq!(
         doc.directive_definitions["a"].args[0].default,
-        Some(async_graphql::Value::String("repeatable on".into()))
+        Some(laravel_lighthouse::schema::Value::String("repeatable on".into()))
     );
     assert_eq!(
         doc.directive_definitions["b"].args[0].default,
-        Some(async_graphql::Value::String("\"on".into()))
+        Some(laravel_lighthouse::schema::Value::String("\"on".into()))
     );
     assert_eq!(
         doc.directive_definitions["c"].description.as_deref(),
@@ -1020,7 +1020,7 @@ fn repeatability_supports_leading_location_separator() {
     let doc = Document::parse("directive @wrap repeatable on | FIELD_DEFINITION").unwrap();
     assert_eq!(
         doc.directive_definitions["wrap"].locations,
-        [async_graphql::parser::types::DirectiveLocation::FieldDefinition]
+        [laravel_lighthouse::schema::DirectiveLocation::FieldDefinition]
     );
 }
 

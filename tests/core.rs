@@ -1048,8 +1048,8 @@ fn injection_values_reject_reserved_and_invalid_roots_without_exposing_contents(
             values.insert("client".to_owned(), json!({ "id": "valid-other-root" }));
             values.insert(root.to_owned(), value);
             let error = InjectionValues::try_new(values).expect_err("invalid roots must reject the whole projection");
-            assert_eq!(error.to_graphql(false).message, "Internal server error");
-            let diagnostic = format!("{error:?} {:?}", error.to_graphql(true));
+            assert!(matches!(error, laravel_lighthouse::Error::Internal(_)));
+            let diagnostic = format!("{error:?} {error}");
             assert!(!diagnostic.contains("private_value_marker"));
             assert!(!diagnostic.contains("private_payload_marker"));
             if !root.is_empty() {
@@ -1080,8 +1080,8 @@ fn injection_values_attach_only_once_even_when_empty_or_cloned() {
             .clone()
             .with_injection_values(second)
             .expect_err("attachment must not replace or merge");
-        assert_eq!(error.to_graphql(false).message, "Internal server error");
-        let diagnostic = format!("{error:?} {:?}", error.to_graphql(true));
+        assert!(matches!(error, laravel_lighthouse::Error::Internal(_)));
+        let diagnostic = format!("{error:?} {error}");
         assert!(!diagnostic.contains("private_first_marker"));
         assert!(!diagnostic.contains("private_second_marker"));
     }
@@ -1419,7 +1419,7 @@ async fn where_key_keeps_each_constraint_on_the_model_key() {
 
 #[tokio::test]
 async fn where_key_uses_defaults_from_the_selected_operation() {
-    use async_graphql::{Request, Variables};
+    use laravel_lighthouse::{Request, Variables};
 
     let graphql = GraphQL::build(Lighthouse::new().schema_sdl(
         r#"
@@ -1453,14 +1453,12 @@ async fn where_key_uses_defaults_from_the_selected_operation() {
         ("Second", json!({"k":["3"]}), json!([{"id":"3"}])),
     ];
 
-    // The pre-parsed document takes precedence over the request text.
     let check = |(name, vars, expected): (&'static str, Value, Value)| {
         let graphql = &graphql;
         async move {
-            let mut req = Request::new("query { rows { id } }")
+            let req = Request::new(doc)
                 .operation_name(name)
                 .variables(Variables::from_json(vars));
-            req.set_parsed_query(async_graphql::parser::parse_query(doc).unwrap());
             let result = graphql.execute_json(req, Context::new(source())).await;
             assert_eq!(
                 result,
@@ -1509,6 +1507,105 @@ async fn where_key_filters_nested_inputs_and_each_list_item() {
             "omitted": [{"id":"1"}, {"id":"2"}, {"id":"3"}],
             "defaulted": [], "singleton": [{"id":"2"}],
             "nested": {"id":"3"}, "selected": {"id":"2"}, "empty": null
+        }})
+    );
+}
+
+#[tokio::test]
+async fn supplied_spread_inputs_apply_defaults_on_custom_queries_only() {
+    let graphql = GraphQL::build(
+        Lighthouse::new()
+            .schema_sdl(
+                r#"
+                input Filter { status: String = "published" }
+                type Query { report(status: String, filter: Filter @spread): String @field(resolver: "Status") }
+                type Mutation { save(filter: Filter @spread): String @field(resolver: "Status") }
+                "#,
+            )
+            .resolver("Status", |info| async move {
+                Ok(info.args.get("status").cloned().unwrap_or(Value::Null))
+            }),
+    )
+    .unwrap();
+    let query = r#"query ($status: String) {
+        empty: report(filter: {})
+        omitted: report(filter: {status: $status})
+        explicit: report(filter: {status: null})
+        absent: report
+        direct: report(status: "draft", filter: {})
+        missingDirect: report(status: $status, filter: {})
+        nullDirect: report(status: null, filter: {})
+    }"#;
+    assert_eq!(
+        run(&graphql, source(), query).await,
+        json!({"data": {
+            "empty":"published", "omitted":"published", "explicit":null, "absent":null,
+            "direct":"draft", "missingDirect":"published", "nullDirect":null
+        }})
+    );
+    assert_eq!(
+        run(&graphql, source(), "mutation { save(filter: {}) }").await,
+        json!({"data": {"save":null}})
+    );
+}
+
+#[tokio::test]
+async fn spread_defaults_preserve_direct_and_nested_injections() {
+    use laravel_lighthouse::InjectionValues;
+
+    let graphql = GraphQL::build(
+        Lighthouse::new()
+            .schema_sdl(
+                r#"
+                input Filter { id: ID = 1 @eq }
+                input Options { id: ID }
+                input Renamed { selected: ID = 1 @rename(attribute: "id") }
+                input Outer { wrapper: Wrapper }
+                input Wrapper { id: ID, child: Filter @spread }
+                type Query {
+                    direct(id: ID @eq, filter: Filter @spread): [Post!]! @all @inject(context: "client.id", name: "id")
+                    dropped(id: ID @eq @drop, filter: Filter @spread): [Post!]!
+                        @all @inject(context: "client.id", name: "id")
+                    hidden(f: Filter @spread @drop, filter: Filter @spread): [Post!]!
+                        @all @inject(context: "client.id", name: "f.id")
+                    nested(id: ID @eq(key: "user_id"), filter: Filter @spread): [Post!]!
+                        @all @inject(context: "client.id", name: "filter.id")
+                    sibling(options: Options @spread, filter: Filter @spread): ID @field(resolver: "Selected")
+                        @inject(context: "client.id", name: "options.id")
+                    object(options: Options @spread, filter: Filter @spread): ID @field(resolver: "Selected")
+                        @inject(context: "client", name: "options")
+                    renamed(id: ID, filter: Renamed @spread): ID @field(resolver: "Selected")
+                        @inject(context: "client.id", name: "id")
+                    wrapped(input: Outer @spread): ID @field(resolver: "Wrapped")
+                    injected(input: Outer @spread): ID @field(resolver: "Wrapped")
+                        @inject(context: "client.id", name: "input.wrapper.id")
+                }
+                type Post { id: ID! }
+                "#,
+            )
+            .resolver("Selected", |info| async move { Ok(info.args["id"].clone()) })
+            .resolver("Wrapped", |info| async move { Ok(info.args["wrapper"]["id"].clone()) }),
+    )
+    .unwrap();
+    let values = InjectionValues::try_new(Row::from_iter([("client".into(), json!({"id": 2}))])).unwrap();
+    let context = Context::new(source()).with_injection_values(values).unwrap();
+    let query = "{
+        direct(filter: {}) { id }
+        dropped(filter: {}) { id }
+        hidden(filter: {}) { id }
+        nested(id: 1, filter: {}) { id }
+        sibling(options: {}, filter: {})
+        object(filter: {})
+        renamed(filter: {})
+        wrapped(input: {wrapper: {id: 2, child: {}}})
+        injected(input: {wrapper: {child: {}}})
+    }";
+    assert_eq!(
+        graphql.execute_json(query, context).await,
+        json!({"data": {
+            "direct":[{"id":"2"}], "dropped":[{"id":"2"}], "hidden":[{"id":"2"}],
+            "nested":[{"id":"2"}], "sibling":"2", "object":"2", "renamed":"2",
+            "wrapped":"2", "injected":"2"
         }})
     );
 }
@@ -1873,15 +1970,15 @@ async fn where_conditions_validates_handlers_after_ast_changes() {
     for (source_handler, final_handler, expected_error) in [
         (
             "\"ValueTwice\"",
-            async_graphql::Value::from("Missing"),
+            laravel_lighthouse::schema::Value::from("Missing"),
             Some("no builder method [Missing]"),
         ),
         (
             "\"ValueTwice\"",
-            async_graphql::Value::Null,
+            laravel_lighthouse::schema::Value::Null,
             Some("must be a non-empty string"),
         ),
-        ("null", async_graphql::Value::from("ValueTwice"), None),
+        ("null", laravel_lighthouse::schema::Value::from("ValueTwice"), None),
     ] {
         let result = GraphQL::build(
             where_conditions_with_handler(source_handler).manipulate_ast(move |event| {
@@ -2866,7 +2963,7 @@ fn registered_where_operators_reject_final_ast_remapping() {
             s5a_with_operators(s5a_registered_operator_schema(), move |values| {
                 let value = values.iter_mut().find(|value| value.name == "DOUBLE_EQ").unwrap();
                 value.directives.push(
-                    Directive::new("enum").arg("value", async_graphql::Value::from_json(target.clone()).unwrap()),
+                    Directive::new("enum").arg("value", laravel_lighthouse::schema::Value::from_json(target.clone())),
                 );
             }),
             &["DOUBLE_EQ", "must map to itself"],
@@ -3252,7 +3349,7 @@ async fn argument_builder_runs_after_builder_methods_and_before_where_conditions
 
 #[tokio::test]
 async fn single_values_are_one_item_lists_for_every_list_argument() {
-    use async_graphql::{Request, Variables};
+    use laravel_lighthouse::{Request, Variables};
 
     let graphql = GraphQL::build(
         Lighthouse::new()

@@ -39,9 +39,9 @@ use laravel_lighthouse::{
 };
 use serde_json::{Value, json};
 
-// Additional Rust control: no-hook execution must enforce the supplied AST before resolver effects.
+// Additional Rust control: no-hook execution must enforce complexity before resolver effects.
 #[tokio::test]
-async fn supplied_ast_complexity_without_hooks_precedes_resolver_effects() {
+async fn complexity_without_hooks_precedes_resolver_effects() {
     let calls = Arc::new(AtomicUsize::new(0));
     let resolver_calls = Arc::clone(&calls);
     let mut lighthouse = Lighthouse::new()
@@ -52,9 +52,7 @@ async fn supplied_ast_complexity_without_hooks_precedes_resolver_effects() {
         });
     lighthouse.settings_mut().max_query_complexity = Some(1);
     let graphql = GraphQL::build(lighthouse).unwrap();
-    let mut request = Request::new("{");
-    request.set_parsed_query(async_graphql::parser::parse_query("{ a: foo b: foo }").unwrap());
-    let response = graphql.execute_json(request, context()).await;
+    let response = graphql.execute_json("{ a: foo b: foo }", context()).await;
     assert_eq!(
         response,
         json!({"data": null, "errors": [{"message": "Max query complexity should be 1 but got 2."}]})
@@ -109,7 +107,7 @@ async fn extension_null_is_not_an_absent_contribution() {
                 Box::pin(async {
                     Ok(Some(ExtensionResponse {
                         key: "answer".into(),
-                        content: async_graphql::Value::Null,
+                        content: Value::Null,
                     }))
                 })
             })
@@ -117,7 +115,7 @@ async fn extension_null_is_not_an_absent_contribution() {
                 Box::pin(async move {
                     tokio::task::yield_now().await;
                     assert!(event.response.extensions.contains_key("answer"));
-                    assert_eq!(event.response.extensions["answer"], async_graphql::Value::Null);
+                    assert_eq!(event.response.extensions["answer"], Value::Null);
                     Ok(())
                 })
             })
@@ -138,7 +136,7 @@ async fn validation_rejection_finalizes_without_resolver_effects() {
         let ends = Arc::clone(&factory_ends);
         ExecutionHooks::new().end_execution(move |event| {
             assert_eq!(event.response.errors.len(), 1);
-            assert_eq!(event.response.data, async_graphql::Value::Null);
+            assert_eq!(event.response.data, Value::Null);
             ends.fetch_add(1, Ordering::SeqCst);
             Box::pin(async { Ok(()) })
         })
@@ -405,7 +403,7 @@ async fn finalizes_ordinary_failures_without_hiding_primary_errors() {
                         .manipulate_result(move |event| {
                             result.lock().unwrap().push("result");
                             Box::pin(async move {
-                                event.response.data = async_graphql::value!({"foo": 43});
+                                event.response.data = json!({"foo": 43});
                                 if matches!(stage, FailingStage::Result) {
                                     Err(laravel_lighthouse::Error::client("result failed"))
                                 } else {
@@ -586,7 +584,7 @@ async fn test_manipulate_the_result() {
     let graphql = GraphQL::build(foo().lifecycle(|| {
         ExecutionHooks::new().manipulate_result(|event| {
             Box::pin(async move {
-                event.response.data = async_graphql::value!({"foo": 43});
+                event.response.data = json!({"foo": 43});
                 Ok(())
             })
         })
@@ -598,6 +596,27 @@ async fn test_manipulate_the_result() {
         json!({"data": {"foo": 43}})
     );
 }
+
+#[tokio::test]
+async fn execute_json_reuses_the_data_seen_by_end_hooks() {
+    let address = Arc::new(AtomicUsize::new(0));
+    let observed = Arc::clone(&address);
+    let graphql = GraphQL::build(foo().lifecycle(move || {
+        let observed = Arc::clone(&observed);
+        ExecutionHooks::new().end_execution(move |event| {
+            let name = event.response.data["__typename"].as_str().unwrap();
+            observed.store(name.as_ptr().addr(), Ordering::Relaxed);
+            Box::pin(async { Ok(()) })
+        })
+    }))
+    .unwrap();
+
+    let response = graphql.execute_json("{ __typename }", context()).await;
+    let name = response["data"]["__typename"].as_str().unwrap();
+    assert_eq!(name, "Query");
+    assert_eq!(name.as_ptr().addr(), address.load(Ordering::Relaxed));
+}
+
 // tests/Integration/LifecycleEventsTest.php::testDispatchesProperLifecycleEvents.
 // Project onto the five supported events; Rust adds extension collision/null and final-result assertions.
 #[tokio::test]
@@ -627,7 +646,7 @@ async fn test_dispatches_proper_lifecycle_events() {
                     .build_extensions_response(move |event| {
                         extensions_trace.lock().unwrap().push("BuildExtensionsResponse");
                         Box::pin(async move {
-                            assert_eq!(event.response.data, async_graphql::value!({"foo": 42}));
+                            assert_eq!(event.response.data, json!({"foo": 42}));
                             Ok(Some(ExtensionResponse {
                                 key: "answer".into(),
                                 content: 1.into(),
@@ -639,8 +658,8 @@ async fn test_dispatches_proper_lifecycle_events() {
                         result_trace.lock().unwrap().push("ManipulateResult");
                         Box::pin(async move {
                             tokio::task::yield_now().await;
-                            assert_eq!(event.response.extensions["answer"], 2.into());
-                            event.response.data = async_graphql::value!({"foo": 43});
+                            assert_eq!(event.response.extensions["answer"], json!(2));
+                            event.response.data = json!({"foo": 43});
                             Ok(())
                         })
                     })
@@ -782,22 +801,6 @@ async fn cancellation_drops_state_without_running_end_hooks() {
     assert_eq!(dropped.load(Ordering::SeqCst), 1);
     assert_eq!(ended.load(Ordering::SeqCst), 0);
 }
-// Additional Rust case: lifecycle validation must inspect the engine's supplied parsed document,
-// not unrelated source text retained in Request::query.
-#[tokio::test]
-async fn lifecycle_complexity_uses_the_supplied_parsed_operation() {
-    let mut lighthouse = foo().lifecycle(ExecutionHooks::new);
-    lighthouse.settings_mut().max_query_complexity = Some(1);
-    let graphql = GraphQL::build(lighthouse).unwrap();
-    let mut request = Request::new("{ foo }");
-    request.set_parsed_query(async_graphql::parser::parse_query("{ a: foo b: foo }").unwrap());
-    let response = graphql.execute_json(request, context()).await;
-    assert_eq!(response["data"], Value::Null);
-    assert_eq!(
-        response["errors"][0]["message"],
-        "Max query complexity should be 1 but got 2."
-    );
-}
 #[derive(Default)]
 struct OperationIdentity {
     actor: String,
@@ -839,14 +842,14 @@ async fn isolates_concurrent_operation_state() {
                             let state = state.lock().unwrap();
                             Ok(Some(ExtensionResponse {
                                 key: "operation".into(),
-                                content: async_graphql::value!({"actor": state.actor.clone(), "name": state.operation.clone(), "n": state.number, "starts": state.starts}),
+                                content: json!({"actor": state.actor.clone(), "name": state.operation.clone(), "n": state.number, "starts": state.starts}),
                             }))
                         })
                     })
                     .end_execution(move |event| {
                         let state = end_state.lock().unwrap();
                         assert_eq!(event.context.user().unwrap().downcast::<String>().unwrap().as_str(), state.actor);
-                        assert_eq!(event.response.data, async_graphql::value!({"value": state.number}));
+                        assert_eq!(event.response.data, json!({"value": state.number}));
                         Box::pin(async { Ok(()) })
                     })
             }),
@@ -918,7 +921,7 @@ mod http {
                 })
                 .manipulate_result(|event| {
                     Box::pin(async move {
-                        event.response.data = async_graphql::value!({"foo": 43});
+                        event.response.data = json!({"foo": 43});
                         Ok(())
                     })
                 })

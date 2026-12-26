@@ -11,8 +11,39 @@ use laravel::search::Searchable;
 use laravel::testing::prelude::*;
 use laravel::time::Timestamp;
 use laravel_lighthouse::query::{Condition, Operator};
-use laravel_lighthouse::{Lighthouse, LighthouseServiceProvider};
+use laravel_lighthouse::{AssertsGraphQL, Lighthouse, LighthouseServiceProvider, MakesGraphQLRequests};
 use serde_json::json;
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
+
+/// Count every successful database query notification, including transaction statements.
+pub(crate) async fn query_event_counter(app: &Application) -> Arc<AtomicUsize> {
+    count_query_events(app, |_| true).await
+}
+
+/// Count read-method notifications, even when the query runs on a writer connection.
+pub(crate) async fn read_query_counter(app: &Application) -> Arc<AtomicUsize> {
+    count_query_events(app, |info| info.read).await
+}
+
+async fn count_query_events(app: &Application, include: fn(&db::QueryInfo) -> bool) -> Arc<AtomicUsize> {
+    app.graphql("{ __typename }").await.assert_graphql_ok();
+    let count = Arc::new(AtomicUsize::new(0));
+    let observed = Arc::clone(&count);
+    app.scope(async || {
+        db::listen(move |info| {
+            if include(info) {
+                observed.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        Ok::<_, laravel::Error>(())
+    })
+    .await
+    .unwrap();
+    count
+}
 
 #[model]
 #[derive(Authenticatable)]

@@ -2,8 +2,8 @@
 
 use std::collections::HashMap;
 
-use async_graphql::dynamic::FieldValue;
-use async_graphql::{Name, Value};
+use crate::engine::dynamic::FieldValue;
+use crate::engine::{Name, Value};
 use serde_json::Value as Json;
 
 use super::resolve::Shared;
@@ -237,6 +237,9 @@ pub(crate) fn to_field_value(
             Ok(Some(FieldValue::list(values)))
         }
         Ty::Named(name) => {
+            if shared.lighthouse.codec_for(document, name).is_some() {
+                return Ok(Some(FieldValue::value(to_value(json))));
+            }
             if let Some(def) = document.get(name) {
                 match &def.kind {
                     Kind::Object { .. } => {

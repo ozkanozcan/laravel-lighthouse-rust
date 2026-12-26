@@ -4,6 +4,18 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project follows
 [Semantic Versioning](https://semver.org/) (0.x releases may change the API between minor versions).
 
+## [Unreleased]
+
+### Added
+
+- Ordered paginated relations can batch on MySQL 8.4 and MariaDB 11.4 in all three pagination modes.
+  See [paginated relations](README.md#paginated-relations) for the supported keys, ordering and fallbacks.
+
+### Thanks
+
+- [@paulfbusch](https://github.com/paulfbusch) for batched relation pages on MySQL and MariaDB
+  ([#105](https://github.com/ozkanozcan/laravel-lighthouse-rust/pull/105)).
+
 ## [0.15.1] - 2026-12-26
 
 ### Fixed

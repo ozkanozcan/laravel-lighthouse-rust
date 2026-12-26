@@ -1,5 +1,6 @@
-//! Per-parent pagination for SQLite. The builder still applies all model predicates and binds the values.
+//! Per-parent pagination. The builder applies the model predicates and binds the values.
 
+mod mysql;
 mod via;
 
 use ::laravel::Result;
@@ -271,8 +272,15 @@ pub(super) async fn select(
     partition: Partition,
 ) -> crate::error::Result<Option<PartitionBatch>> {
     let connection = db::default_connection().map_err(internal)?;
-    if connection.driver() != db::Driver::Sqlite {
-        return Ok(None);
+    match connection.driver() {
+        db::Driver::MySql | db::Driver::MariaDb => {
+            return match mysql::load(&connection, source, query, pivot, partition).await {
+                Err(error) if mysql::cannot_batch(&error) => Ok(None),
+                result => result.map_err(internal),
+            };
+        }
+        db::Driver::Sqlite => {}
+        _ => return Ok(None),
     }
     // Direct counts never evaluate the requested sort columns.
     if partition.limit == 0 && pivot.is_none() {

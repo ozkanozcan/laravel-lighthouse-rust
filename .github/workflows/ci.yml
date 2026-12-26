@@ -93,3 +93,39 @@ jobs:
           cargo -Vv
       - name: Check adapter without SQLite defaults
         run: cargo check --locked --no-default-features --features "laravel,$DRIVER" --lib
+
+  mysql-pagination:
+    name: Relation pagination / ${{ matrix.image }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - image: mysql:8.4
+            driver: mysql
+            health: mysqladmin ping -h 127.0.0.1 --silent
+          - image: mariadb:11.4
+            driver: mariadb
+            health: healthcheck.sh --connect --innodb_initialized
+    services:
+      database:
+        image: ${{ matrix.image }}
+        env:
+          MYSQL_ROOT_PASSWORD: root
+          MYSQL_DATABASE: lighthouse_test
+          MYSQL_USER: lighthouse
+          MYSQL_PASSWORD: lighthouse
+        ports:
+          - 3306/tcp
+        options: >-
+          --health-cmd="${{ matrix.health }}"
+          --health-interval=5s --health-timeout=5s --health-retries=20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Run pagination tests against the selected server
+        env:
+          LIGHTHOUSE_MYSQL_TEST_URL: ${{ matrix.driver }}://lighthouse:lighthouse@127.0.0.1:${{ job.services.database.ports[3306] }}/lighthouse_test
+        run: cargo +stable test --locked --no-default-features --features mysql --test mysql_pagination -- --ignored --test-threads=1

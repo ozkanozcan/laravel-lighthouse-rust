@@ -8,6 +8,8 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- Ordered paginated relations can batch on MySQL 8.4 and MariaDB 11.4 in all three pagination modes.
+  See [paginated relations](README.md#paginated-relations) for the supported keys, ordering and fallbacks.
 - `Request` implements `Serialize` and `From<&String>`, and `Response`, `ResponseError`, `Location` and
   `PathSegment` implement `Deserialize`. These conversions existed before 0.15.0 through the engine types. A
   deserialized error needs a `message`; `data`, `locations` and `path` may be missing.

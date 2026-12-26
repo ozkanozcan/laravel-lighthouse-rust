@@ -602,7 +602,7 @@ See [`examples/plain.rs`](examples/plain.rs).
 | `laravel` | yes | The integration: provider, route, data source, auth, validation, commands, test helpers |
 | `sqlite` | yes | SQLite backend on `laravel-rust` |
 | `postgres` | no | PostgreSQL backend |
-| `mysql` | no | MySQL backend |
+| `mysql` | no | MySQL and MariaDB backend |
 | `search` | yes | `@search` through the framework's model search |
 
 `default-features = false, features = ["postgres"]` builds for PostgreSQL only.
@@ -691,10 +691,42 @@ For example, `comments: [Comment!]! @morphMany(type: PAGINATOR)` returns a `Comm
 `CommentSimplePaginator` and `CONNECTION` a `CommentConnection`. Omitting `type` keeps the plain list.
 Unknown pagination types fail at schema build time.
 
-On SQLite, all six directives can batch up to 1,000 parent keys with the same filters, ordering and page.
+All six directives can batch up to 1,000 parent keys with the same filters, ordering and page on
+SQLite, MySQL 8.4 and MariaDB 11.4. Other server versions keep the per-parent queries.
 Each parent gets its own slice. A page past the end still reports the parent's total. `SIMPLE` uses
 one extra row to detect the next page. Small groups and requests inside a Laravel transaction keep
 the per-parent queries. Transactional reads stay in the calling task.
+Set `LIGHTHOUSE_BATCHLOAD_RELATIONS=false` to load each parent separately.
+
+#### MySQL and MariaDB
+
+Use the `mysql` feature and the matching connection URL (`mysql://` or `mariadb://`). Order the
+relation explicitly by the related table's single integer primary key, ascending or descending.
+This example uses `posts.id` as the primary key and an integer `posts.user_id`.
+
+```graphql
+type User {
+    id: ID!
+    posts: [Post!]! @hasMany(type: PAGINATOR) @orderBy(column: "id", direction: DESC)
+}
+```
+
+For `@hasMany` and `@morphMany`, an index starting with the foreign key lets the adapter combine
+limited per-parent lookups with `UNION ALL`. It can split a large group across up to four pooled
+connections. `SIMPLE` skips the counts. Without that index, the adapter ranks the matching keys
+with a window function before fetching the visible models.
+
+For pivot and through relations, the adapter ranks matching links. Repeated links count separately.
+If their order affects a page, the original queries recover that parent's pivot attributes.
+For an indexed through key, a bounded probe keeps the original queries when the group averages
+more than 100 matches per parent. In that case ranking all matches can cost more than the saved reads.
+
+Each group needs a metadata read. Batching requires base tables and integer lookup and join columns.
+Scopes, soft deletes and simple scalar comparisons, `IN` and null checks apply before paging.
+Unordered requests, other sort orders, JSON filters, text keys, separate read/write endpoints and
+unsupported layouts keep the original queries. A zero page size also keeps the original behavior.
+
+#### SQLite
 
 For `@hasMany` and `@morphMany`, index the foreign key followed by the sort columns. The adapter
 checks the current table and indexes once per batch. Indexed lookups can use up to eight page queries,
@@ -720,8 +752,9 @@ matches can be slower than the original queries. `SIMPLE` keeps the original que
 on the join key can serve them.
 
 Views, tables without an accessible rowid and tables with virtual generated columns also use the
-original queries. Fewer queries do not always mean lower latency. Set `LIGHTHOUSE_BATCHLOAD_RELATIONS=false`
-to load each parent separately.
+original queries. Fewer queries do not always mean lower latency.
+
+#### Custom data sources
 
 Custom data sources can implement `DataSource::select_partitioned` for direct relations and
 `DataSource::select_partitioned_via` for pivot or through relations independently. Both default to
@@ -889,7 +922,7 @@ Uploads follow the GraphQL multipart request specification: declare
 - `@hasOneThrough` and `@hasManyThrough` need the `through` model; irregular morph names need `morphName`.
 - `@find` needs at least one argument with a query directive (`@eq`, `@whereKey`, ...).
 - Plain relations are batched by default. The framework can batch [paginated relations](#paginated-relations)
-  on SQLite and loads unsupported queries separately for each parent.
+  on SQLite, MySQL 8.4 and MariaDB 11.4 and loads unsupported queries separately for each parent.
 - A negative page size on a paginated relation is reported for every parent, at that parent's path. Lighthouse
   reports it once, at the first parent.
 - `@guard` checks the one user type you register; the `with` guard names are reported, not selected.
@@ -940,7 +973,8 @@ Selected PHP-to-Rust adaptations are listed in `tests/PORTS.md`.
 [CI](.github/workflows/ci.yml) runs on pull requests, pushes to `main` and manual dispatches.
 Four Ubuntu jobs check, lint and test the core (`--no-default-features`) and default features on Rust
 1.99.0 (MSRV) and stable. Stable also checks formatting and runs normal package verification. Two
-additional stable jobs compile the PostgreSQL and MySQL adapters; they do not run those databases.
+additional stable jobs compile the PostgreSQL and MySQL adapters. Two service jobs compare paginated
+relations with batching on and off against MySQL 8.4 and MariaDB 11.4 and check the number of reads.
 
 The repository tracks Cargo-generated `Cargo.lock` for reproducible contributor and CI builds.
 Update it with dependency changes and review the resulting graph; it does not pin downstream users.
@@ -965,6 +999,14 @@ cargo package --locked
 Packaging includes Cargo's pristine-source build verification; it does not publish the crate. CI uses
 read-only repository contents access, no persisted checkout credentials, and each hosted job's default
 target directory. GitHub owns hosted-runner disposal.
+
+To run the optional database tests, start with a fresh disposable database named `lighthouse_test`.
+The tests create and alter fixture tables. Set `LIGHTHOUSE_MYSQL_TEST_URL` to the test connection,
+using `mysql://` for MySQL or `mariadb://` for MariaDB. Run once per server.
+
+```sh
+cargo test --locked --no-default-features --features mysql --test mysql_pagination -- --ignored --test-threads=1
+```
 
 ## OzSuite packages
 

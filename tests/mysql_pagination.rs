@@ -271,6 +271,7 @@ async fn direct_relation_pages_match_the_real_server_reference() {
     }
     assert_batch_sizes(&batched, &unbatched).await;
     assert_transaction(&batched).await;
+    assert_layout_changes(&batched, &unbatched).await;
 }
 
 async fn assert_transaction(batched: &Application) {
@@ -284,13 +285,15 @@ async fn assert_transaction(batched: &Application) {
         })
         .await
         .unwrap();
+    let joined = Arc::new(AtomicUsize::new(0));
+    let observed = joined.clone();
     let rollback = batched
         .scope(async || {
-            db::listen(|info| {
-                if info.read && info.sql.contains("from `posts`") && info.sql.contains("order by") {
+            db::listen(move |info| {
+                if info.read && info.joined_transaction && info.sql.contains("from `posts`") {
                     assert_eq!(info.connection, "mysql_test");
-                    assert!(info.joined_transaction);
                     assert!(!info.sql.contains("__lighthouse_"));
+                    observed.fetch_add(1, Ordering::Relaxed);
                 }
             });
             db::transaction(async |_| {
@@ -310,6 +313,7 @@ async fn assert_transaction(batched: &Application) {
         })
         .await
         .unwrap_err();
+    assert_eq!(joined.load(Ordering::Relaxed), 12);
     assert_eq!(rollback.to_string(), "roll back the fixture");
     assert!(
         !batched
@@ -346,6 +350,54 @@ async fn assert_batch_sizes(batched: &Application, reference: &Application) {
             assert_eq!(result.json()["data"]["users"].as_array().unwrap().len(), n);
             let reads = count.swap(0, Ordering::Relaxed);
             assert!(reads <= budget, "{reads} reads for {n} parents on page {page}");
+        }
+    }
+}
+
+// Reuse one application across DDL. The first change removes just the index,
+// the second invalidates the proof that ordering by id alone is deterministic.
+async fn assert_layout_changes(batched: &Application, reference: &Application) {
+    let limited = app_with_pool(direct_provider(), "true", 1).await;
+    limited
+        .scope(async || {
+            let db = db::default_connection()?;
+            db.query(
+                "INSERT INTO posts (user_id, votes, published)
+                  SELECT id, 1, TRUE FROM users WHERE id <= 20 UNION ALL
+                  SELECT id, 2, TRUE FROM users WHERE id <= 20",
+            )
+            .unprepared()
+            .await?;
+            db.query("SET SESSION sql_select_limit = 32").unprepared().await?;
+            Ok::<_, laravel::Error>(())
+        })
+        .await
+        .unwrap();
+    let query = "{ users(n: 20) { paged(first: 2) { data { id } paginatorInfo { total } } } }";
+    assert_same_page(&limited, reference, query).await;
+    let count = reads(batched).await;
+    for (ddl, batchable) in [
+        ("ALTER TABLE posts DROP INDEX posts_by_user_id", true),
+        (
+            "ALTER TABLE posts DROP PRIMARY KEY, ADD PRIMARY KEY (id, user_id)",
+            false,
+        ),
+    ] {
+        batched
+            .scope(async || db::default_connection().unwrap().query(ddl).unprepared().await.unwrap())
+            .await;
+        assert_same_page(
+            batched,
+            reference,
+            "{ users(n: 20) { paged(first: 1) { data { id } paginatorInfo { total } } } }",
+        )
+        .await;
+        let reads = count.swap(0, Ordering::Relaxed);
+        if batchable {
+            assert_eq!(reads, 3);
+            assert_same_page(&limited, reference, query).await;
+        } else {
+            assert!(reads >= 41);
         }
     }
 }

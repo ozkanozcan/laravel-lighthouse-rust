@@ -59,10 +59,13 @@ pub(super) async fn inspect(
 
     // Keep these lookups separate inside one statement. Joining the catalog
     // views can force MariaDB to inspect unrelated schemas on every batch.
+    // A session row limit can truncate a parent's original link query or
+    // hide part of a composite primary key. Require the unlimited default.
     let rows = db::query!(
         "SELECT VERSION(), @@max_allowed_packet, table_name, table_type, NULL, NULL, NULL, NULL \
          FROM information_schema.tables \
          WHERE table_schema = DATABASE() AND table_name IN ({model_table}, {link_table}) \
+          AND @@sql_select_limit = 18446744073709551615 \
          UNION ALL \
          SELECT VERSION(), @@max_allowed_packet, table_name, 'column', column_name, data_type, column_type, extra \
          FROM information_schema.columns \

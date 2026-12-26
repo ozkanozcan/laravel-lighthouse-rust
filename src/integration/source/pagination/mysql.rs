@@ -54,6 +54,12 @@ fn direct(query: &QuerySpec, tables: &Tables, partition: &Partition) -> Builder 
         ))
 }
 
+// A probe that cannot fit on the wire must also decline the batch.
+async fn exceeds(query: Builder, limit: u64, max_packet: u64) -> Result<bool> {
+    let probe = query.select((db::raw!("1"),)).offset(limit).limit(1);
+    Ok(!fits(&probe, max_packet, 1)? || !probe.into_query().select().await?.is_empty())
+}
+
 async fn via(
     query: &QuerySpec,
     pivot: &HasPivot,
@@ -66,11 +72,12 @@ async fn via(
     // PivotRows converts the link to a JSON key before matching it in Rust.
     // A SQL join would also match unsigned values that cannot round-trip as i64.
     if layout.unsigned_link
-        && links
-            .clone()
-            .filter(col(&pivot.related_pivot_key).gt(i64::MAX))
-            .exists()
-            .await?
+        && exceeds(
+            links.clone().filter(col(&pivot.related_pivot_key).gt(i64::MAX)),
+            0,
+            layout.max_packet,
+        )
+        .await?
     {
         return Ok(None);
     }
@@ -91,15 +98,11 @@ async fn via(
     // A single through link can match thousands of models. An indexed lookup
     // can stop at LIMIT, whereas a window must rank the entire join. Bound
     // the probe to just over the 100 matches per parent in the dense fixture.
-    if layout.indexed && pivot.related_key != query.orders[0].column {
-        let probe = input
-            .clone()
-            .select((db::raw!("1"),))
-            .offset(100 * partition.keys.len() as u64)
-            .limit(1);
-        if !fits(&probe, layout.max_packet, 1)? || !probe.into_query().select().await?.is_empty() {
-            return Ok(None);
-        }
+    if layout.indexed
+        && pivot.related_key != query.orders[0].column
+        && exceeds(input.clone(), 100 * partition.keys.len() as u64, layout.max_packet).await?
+    {
+        return Ok(None);
     }
     // MySQL hides temporary tables from information_schema. Reopening a
     // shadowing link table in this same statement raises ER_CANT_REOPEN_TABLE,
@@ -223,20 +226,21 @@ async fn run(
             .right_join(db::sub(shadow, "shadow"), col("shadow.n").eq(0))
             .add_select((col("shadow.n"),));
     }
+    // The page can run on a different pooled session. Its implicit SELECT
+    // limit must never cut off the last parents in a combined result.
+    let pages = pages.limit(u64::MAX);
     if !fits(&pages, layout.max_packet, 1)? {
         return Ok(None);
     }
-    let rows = match pages.into_query().select().await {
-        Ok(rows) => rows,
-        Err(error) if cannot_batch(&error) => return Ok(None),
-        Err(error) => return Err(error),
-    };
+    let rows = pages.into_query().select().await?;
     decode(&rows, pivot.is_some(), maria)
 }
 
-fn cannot_batch(error: &::laravel::Error) -> bool {
+pub(super) fn cannot_batch(error: &::laravel::Error) -> bool {
     match error.downcast_ref::<db::DatabaseError>() {
-        Some(db::DatabaseError::Database(server)) => server.mysql_errno == Some(1137),
+        // max_join_size can reject the layout read, a probe or the page (1104).
+        // A temporary table cannot be reopened in the same statement (1137).
+        Some(db::DatabaseError::Database(server)) => matches!(server.mysql_errno, Some(1104 | 1137)),
         // The original queries receive the pivot and model separately. The
         // driver's packet codec wraps an oversized combined row as an I/O error.
         Some(db::DatabaseError::Io(io)) => io.to_string() == "Packet is larger than max_allowed_packet",

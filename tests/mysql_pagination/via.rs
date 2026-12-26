@@ -1,6 +1,6 @@
 //! MySQL coverage for paginated pivot and through relations.
 
-use super::{app_with_pool, assert_batched, assert_same_page, mysql_app};
+use super::{app_with_pool, assert_batched, assert_same_page, mysql_app, reads};
 use laravel::db;
 use laravel_lighthouse::{Lighthouse, LighthouseServiceProvider};
 use serde_json::json;
@@ -83,6 +83,29 @@ async fn create_via_fixture() -> laravel::Result<()> {
     }
 
     Ok(())
+}
+
+async fn assert_join_size_fallback() {
+    let batched = app_with_pool(provider(), "true", 1).await;
+    let individual = app_with_pool(provider(), "false", 1).await;
+    let query = "{ parents { roles(first: 1) { data { id } paginatorInfo { total } } } }";
+    assert_same_page(&batched, &individual, query).await;
+
+    // The server can reject the layout read or the combined page while
+    // allowing every individual lookup. Keep each app on its own session.
+    let count = reads(&batched).await;
+    for sql in ["SET SESSION max_join_size = 200", "SET SESSION max_join_size = 50"] {
+        for app in [&batched, &individual] {
+            app.scope(async || db::default_connection().unwrap().query(sql).unprepared().await.unwrap())
+                .await;
+        }
+        count.store(0, std::sync::atomic::Ordering::Relaxed);
+        assert_same_page(&batched, &individual, query)
+            .await
+            .assert_json_path("data.parents.0.roles.paginatorInfo.total", 2);
+    }
+    // At the lower limit expect one root read plus links, count and page for all 24 parents.
+    assert!(count.load(std::sync::atomic::Ordering::Relaxed) >= 73);
 }
 
 #[ignore = "requires a fresh disposable MySQL or MariaDB database named lighthouse_test"]
@@ -181,6 +204,8 @@ async fn pivot_and_through_pages_match_the_real_server_reference() {
     )
     .await;
 
+    assert_join_size_fallback().await;
+
     // Duplicate pivot rows must still represent separate page entries and keep their own payload.
     batched
         .scope(async || {
@@ -209,6 +234,34 @@ async fn pivot_and_through_pages_match_the_real_server_reference() {
     let mut labels = ["roles", "next"].map(|field| first[field]["data"][0]["pivot"]["label"].as_str().unwrap());
     labels.sort();
     assert_eq!(labels, ["p1-r1", "p1-r1-duplicate"]);
+
+    // More models than the indexed through probe accepts. The fallback must
+    // retain the total and return the same slice even far from the first page.
+    batched
+        .scope(async || {
+            let db = db::default_connection()?;
+            db.query("CREATE INDEX via_author ON via_posts (author_id, id)")
+                .unprepared()
+                .await?;
+            db.query(
+                "INSERT INTO via_posts SELECT 10000 + a.id*10000 + b.id*100 + c.id, 1, 1, 0
+                  FROM via_parents a CROSS JOIN via_parents b CROSS JOIN via_parents c WHERE a.id <= 5",
+            )
+            .unprepared()
+            .await?;
+            Ok::<_, laravel::Error>(())
+        })
+        .await
+        .unwrap();
+    let count = reads(&batched).await;
+    assert_same_page(
+        &batched,
+        &unbatched,
+        "{ parents { throughPosts(first: 2, page: 1000) { data { id } paginatorInfo { total } } } }",
+    )
+    .await
+    .assert_json_path("data.parents.0.throughPosts.paginatorInfo.total", 2889);
+    assert!(count.load(std::sync::atomic::Ordering::Relaxed) >= 73);
 
     // A temporary link table can hide the integer column from the layout
     // check. In SQL '01' matches 1, but PivotRows preserves the text key.

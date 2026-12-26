@@ -274,9 +274,10 @@ pub(super) async fn select(
     let connection = db::default_connection().map_err(internal)?;
     match connection.driver() {
         db::Driver::MySql | db::Driver::MariaDb => {
-            return mysql::load(&connection, source, query, pivot, partition)
-                .await
-                .map_err(internal);
+            return match mysql::load(&connection, source, query, pivot, partition).await {
+                Err(error) if mysql::cannot_batch(&error) => Ok(None),
+                result => result.map_err(internal),
+            };
         }
         db::Driver::Sqlite => {}
         _ => return Ok(None),

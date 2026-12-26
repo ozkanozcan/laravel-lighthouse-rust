@@ -303,6 +303,8 @@ pub struct Partition {
     /// Whether to count all matching rows per key, even when the requested page is empty.
     /// If false, the last requested row only indicates whether there is another page.
     pub include_total: bool,
+    /// Distinguish a through field from a pivot with the same physical keys.
+    pub(crate) has_many_through: bool,
 }
 
 /// One key's page, in the order specified by the query.

@@ -11,6 +11,11 @@ All notable changes to this project are documented here. The format follows
 - Ordered paginated relations can batch on MySQL 8.4 and MariaDB 11.4 in all three pagination modes.
   See [paginated relations](README.md#paginated-relations) for the supported keys, ordering and fallbacks.
 
+### Changed
+
+- SQLite can use an index for unfiltered `@hasManyThrough` paginator and connection pages ordered by
+  the related integer primary key, avoiding a full ranking of every parent's matches.
+
 ### Thanks
 
 - [@paulfbusch](https://github.com/paulfbusch) for batched relation pages on MySQL and MariaDB

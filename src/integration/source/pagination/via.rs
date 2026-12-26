@@ -5,7 +5,7 @@ use ::laravel::db::{self, Builder, col};
 use serde_json::Value as Json;
 
 use super::super::{LaravelSource, Tables, builder, decode_column};
-use super::{MAX_BINDINGS, filtered_rows, normalize_keys, rowid_table, simple_column};
+use super::{MAX_BINDINGS, filtered_rows, indexed_ids, normalize_keys, rowid_table, simple_column};
 use crate::datasource::Row;
 use crate::query::{HasPivot, Partition, PartitionBatch, PartitionPage, QuerySpec};
 
@@ -14,8 +14,46 @@ const MODEL_START: usize = 5;
 
 struct Layout {
     indexed_links: bool,
+    indexed_through: bool,
     unique_order: bool,
     reverse: bool,
+}
+
+// A through row must be addressable by its rowid. With the related primary key as
+// the sole order, an index on (foreign key, implicit rowid) or (foreign key, primary
+// key) can serve both the count and the ordered page.
+fn through_index(query: &QuerySpec, pivot: &HasPivot, partition: &Partition) -> Option<db::Raw> {
+    let [order] = query.orders.as_slice() else {
+        return None;
+    };
+    if !partition.has_many_through
+        || !partition.include_total
+        || !query.conditions.is_empty()
+        || !pivot.query.conditions.is_empty()
+    {
+        return None;
+    }
+
+    let links = pivot.query.table.as_str();
+    let parent = partition.column.as_str();
+    let target = pivot.related_pivot_key.as_str();
+    let table = query.table.as_str();
+    let key = pivot.related_key.as_str();
+    let order = order.column.as_str();
+
+    // Keep the index and its columns in the same schema. A temporary index on an
+    // unrelated table can have the same name and shadow an unqualified lookup.
+    Some(db::raw!(
+        "exists(select 1 from pragma_table_xinfo({links}) where name = {target} and pk = 1 and type = 'INTEGER' collate nocase) \
+        and not exists(select 1 from pragma_index_list({links}) where origin = 'pk') \
+        and exists(select 1 from pragma_table_xinfo({links}) where name = {parent} and type = 'INTEGER' collate nocase) \
+        and exists(select 1 from pragma_table_xinfo({table}) where name = {key} and type = 'INTEGER' collate nocase) \
+        and exists(select 1 from pragma_index_list({table}, 'main') i, pragma_index_info(i.name, 'main') f, main.sqlite_schema s \
+        where i.partial = 0 and f.seqno = 0 and f.name = {key} and s.type = 'index' and s.name = i.name \
+        and s.tbl_name = {table} collate nocase and instr(lower(s.sql), 'collate') = 0 \
+        and exists(select 1 from pragma_index_xinfo(i.name, 'main') \
+        where seqno = 1 and (cid = -1 or name = {order} collate nocase)))"
+    ))
 }
 
 // PivotRows looks up column names case-sensitively and treats 1 and "1" as
@@ -44,24 +82,26 @@ async fn layout(query: &QuerySpec, pivot: &HasPivot, partition: &Partition) -> R
             not in (select name from pragma_table_xinfo({table})))"
         ));
     }
-    let rows = model
-        .add_select((
-            db::expr(keyed_table(links, &pivot.related_pivot_key)),
-            db::raw!("exists(select 1 from pragma_index_list({table}))"),
-            db::raw!("exists(select 1 from pragma_index_list({links}))"),
-            db::raw!(
-                "(select name from pragma_table_xinfo({table}) where pk = 1 and type = 'INTEGER' collate nocase \
+    let mut check = model.add_select((
+        db::expr(keyed_table(links, &pivot.related_pivot_key)),
+        db::raw!("exists(select 1 from pragma_index_list({table}))"),
+        db::raw!("exists(select 1 from pragma_index_list({links}))"),
+        db::raw!(
+            "(select name from pragma_table_xinfo({table}) where pk = 1 and type = 'INTEGER' collate nocase \
                 and not exists(select 1 from pragma_index_list({table}) where origin = 'pk'))"
-            ),
-            db::raw!("(select reverse_unordered_selects from pragma_reverse_unordered_selects)"),
-            db::raw!(
-                "exists(select 1 from pragma_index_list({table}) i, pragma_index_info(i.name) f \
+        ),
+        db::raw!("(select reverse_unordered_selects from pragma_reverse_unordered_selects)"),
+        db::raw!(
+            "exists(select 1 from pragma_index_list({table}) i, pragma_index_info(i.name) f \
                 where i.\"unique\" = 0 and f.seqno = 0 and f.name = {key} collate nocase)"
-            ),
-        ))
-        .into_query()
-        .select()
-        .await?;
+        ),
+    ));
+    let index = through_index(query, pivot, partition);
+    let check_through = index.is_some();
+    if let Some(index) = index {
+        check = check.add_select([index]);
+    }
+    let rows = check.into_query().select().await?;
     let Some(row) = rows.first() else {
         return Ok(None);
     };
@@ -78,10 +118,12 @@ async fn layout(query: &QuerySpec, pivot: &HasPivot, partition: &Partition) -> R
         return Ok(None);
     }
     let primary: Option<String> = row.try_get(4)?;
+    let unique_order = query.orders.is_empty()
+        || primary.is_some_and(|pk| query.orders.iter().any(|o| o.column.eq_ignore_ascii_case(&pk)));
     Ok(Some(Layout {
         indexed_links: row.try_get::<i64>(3)? != 0,
-        unique_order: query.orders.is_empty()
-            || primary.is_some_and(|pk| query.orders.iter().any(|o| o.column.eq_ignore_ascii_case(&pk))),
+        indexed_through: check_through && unique_order && row.try_get::<i64>(7)? != 0,
+        unique_order,
         reverse: row.try_get::<i64>(5)? != 0,
     }))
 }
@@ -168,28 +210,74 @@ fn memberships(
         ))
 }
 
-pub(super) async fn load(
-    source: &LaravelSource,
-    mut query: QuerySpec,
-    pivot: HasPivot,
-    mut partition: Partition,
-) -> Result<Option<PartitionBatch>> {
-    if !simple_column(&pivot.query.table)
-        || !simple_column(&pivot.related_pivot_key)
-        || !simple_column(&pivot.related_key)
-    {
-        return Ok(None);
-    }
-    let Some(layout) = layout(&query, &pivot, &partition).await? else {
-        return Ok(None);
-    };
-    if partition.limit == 0 {
-        query.orders.clear();
-    }
-    let tables = source.tables(&[&query, &pivot.query]).await;
-    normalize_keys(&tables, &pivot.query.table, &mut partition);
-    let keys = serde_json::to_string(&partition.keys)?;
-    let members = memberships(&query, &pivot, &tables, &keys, &partition, &layout);
+// Group through IDs once, even without an index on the parent key. Skip empty links
+// here so neither the count nor the ordered lookup has to unpack their IDs.
+fn indexed(query: &QuerySpec, pivot: &HasPivot, tables: &Tables, keys: &str, partition: &Partition) -> Builder {
+    let requested = db::table(db::raw!("json_each({keys})")).select([db::raw!("+value")]);
+    let children = db::table(format!("{} as child", query.table).as_str())
+        .filter(col(format!("child.{}", pivot.related_key)).eq(col("link._rowid_")))
+        .select([db::raw!("1")]);
+    let groups = db::table(format!("{} as link", pivot.query.table).as_str())
+        .filter(col(&partition.column).is_in(requested))
+        .filter(db::exists(children))
+        .select((
+            col(&partition.column).alias("fk"),
+            db::raw!("json_group_array(_rowid_)").alias("targets"),
+        ))
+        .group_by([&partition.column]);
+
+    let targets = db::table(db::raw!("json_each(parents.targets)")).select([db::raw!("+value")]);
+    let related = col(&pivot.related_key).is_in(targets);
+    let total = builder(query, tables, false)
+        .filter(related.clone())
+        .select([db::raw!("count(*)")]);
+    let offset = partition.offset;
+    let ids = indexed_ids(query, tables, related, offset, partition.limit);
+    // Keep the subquery from being flattened and counting again for each visible row.
+    let pages = db::table(db::raw!("json_each({keys}) as requested"))
+        .cross_join(db::sub(groups, "parents"))
+        .filter(col("parents.fk").eq(db::raw!("+requested.value")))
+        .select((
+            col("requested.key").alias("n"),
+            db::expr(total).alias("t"),
+            ids.alias("ids"),
+        ))
+        .limit(partition.keys.len() as u64);
+
+    // Keep the total even past the last page. Each visible model identifies exactly one link.
+    db::table(db::sub(pages, "page"))
+        .left_join(db::raw!("json_each(page.ids) as item"), db::raw!("1"))
+        .left_join(
+            format!("{} as model", query.table).as_str(),
+            col("model._rowid_").eq(col("item.value")),
+        )
+        .left_join(
+            format!("{} as links", pivot.query.table).as_str(),
+            col("links._rowid_").eq(col(format!("model.{}", pivot.related_key))),
+        )
+        .select((
+            col("page.n"),
+            db::raw!("coalesce(item.key + {offset} + 1, 0)"),
+            col("page.t"),
+            db::raw!("0").alias("tied"),
+            db::raw!("1").alias("exact"),
+            "model.*",
+            db::raw!("0").alias(BOUNDARY),
+            "links.*",
+        ))
+        .order_by(col("page.n"))
+        .order_by(col("item.key"))
+}
+
+fn ranked(
+    query: &QuerySpec,
+    pivot: &HasPivot,
+    tables: &Tables,
+    keys: &str,
+    partition: &Partition,
+    layout: &Layout,
+) -> Builder {
+    let members = memberships(query, pivot, tables, keys, partition, layout);
     let offset = partition.offset;
     let end = offset + partition.limit;
     let visible = col("page.position").gt(offset) & col("page.position").le(end);
@@ -202,8 +290,7 @@ pub(super) async fn load(
         visible.clone() | (col("page.exact").eq(0) & col("page.position").eq(1))
     };
     // Keep placeholder rows for totals, without loading their model or link payloads.
-    let keys = keys.as_str();
-    let page = db::table(db::raw!("json_each({keys}) as parents"))
+    db::table(db::raw!("json_each({keys}) as parents"))
         .join(db::sub(members, "page"), col("page.fk").eq(db::raw!("+parents.value")))
         .left_join(
             format!("{} as model", query.table).as_str(),
@@ -225,7 +312,38 @@ pub(super) async fn load(
             "links.*",
         ))
         .order_by(col("parents.key"))
-        .order_by(col("page.position"));
+        .order_by(col("page.position"))
+}
+
+pub(super) async fn load(
+    source: &LaravelSource,
+    mut query: QuerySpec,
+    pivot: HasPivot,
+    mut partition: Partition,
+) -> Result<Option<PartitionBatch>> {
+    if !simple_column(&pivot.query.table)
+        || !simple_column(&pivot.related_pivot_key)
+        || !simple_column(&pivot.related_key)
+    {
+        return Ok(None);
+    }
+    let Some(layout) = layout(&query, &pivot, &partition).await? else {
+        return Ok(None);
+    };
+    let tables = source.tables(&[&query, &pivot.query]).await;
+    normalize_keys(&tables, &pivot.query.table, &mut partition);
+    let keys = serde_json::to_string(&partition.keys)?;
+    let page = if layout.indexed_through
+        && partition.keys.iter().all(Json::is_i64)
+        && tables.values().all(|table| table.deleted_at.is_none())
+    {
+        indexed(&query, &pivot, &tables, &keys, &partition)
+    } else {
+        if partition.limit == 0 {
+            query.orders.clear();
+        }
+        ranked(&query, &pivot, &tables, &keys, &partition, &layout)
+    };
     if page.to_sql()?.bindings().len() > MAX_BINDINGS {
         return Ok(None);
     }

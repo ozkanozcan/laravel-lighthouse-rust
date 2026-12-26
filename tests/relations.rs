@@ -4,8 +4,8 @@
 
 mod common;
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use laravel::db;
 use laravel::testing::prelude::*;
@@ -1536,6 +1536,125 @@ async fn paginated_has_many_through_applies_the_parent_and_scope_before_paging()
         .assert_json_path("data.countries.2.connection.pageInfo.total", 0);
 
     assert_batch_reads_at_most(&app, &unbatched, query, 8).await;
+}
+
+#[laravel::test]
+async fn indexed_has_many_through_pages_keep_totals_and_pivot_rows() {
+    let lighthouse = common::lighthouse().schema_sdl(
+        r#"
+        type Query { countries: [Country!]! @all @orderBy(column: "id") }
+        type Country {
+            paged(id: ID @eq): [Article!]! @hasManyThrough(through: "Author", type: PAGINATOR)
+                @orderBy(column: "id", direction: DESC)
+            connection: [Article!]! @hasManyThrough(through: "Author", type: CONNECTION)
+                @orderBy(column: "id")
+            grouped: [Article!]! @hasManyThrough(through: "Author", type: PAGINATOR)
+                @orderBy(column: "author_id")
+            viaPivot: [Article!]! @belongsToMany(type: PAGINATOR, table: "authors",
+                foreignPivotKey: "country_id", relatedPivotKey: "id", relatedKey: "author_id")
+                @orderBy(column: "id")
+        }
+        type Article { id: ID! pivot: Author! }
+        type Author { id: ID! country_id: ID! }
+        "#,
+    );
+    let (app, unbatched) = pagination_apps(LighthouseServiceProvider::new(lighthouse), async || {
+        // Interleave the first country's authors. Country 2 has one article, 3 no authors and 4 no articles.
+        db::default_connection()?
+            .query(
+                "INSERT INTO countries VALUES (2, 'B'), (3, 'C'), (4, 'D');
+                 CREATE TABLE authors (id INTEGER PRIMARY KEY, country_id INTEGER);
+                 INSERT INTO authors VALUES (8, 1), (4, 1), (9, 2), (10, 4);
+                 CREATE TABLE articles (id INTEGER PRIMARY KEY, author_id INTEGER);
+                 CREATE INDEX by_author ON articles(author_id);
+                 INSERT INTO articles VALUES (1, 8), (2, 4), (3, 8), (4, 4), (5, 8), (6, 9), (7, NULL);",
+            )
+            .unprepared()
+            .await?;
+        Ok(())
+    })
+    .await;
+
+    let query = r#"{
+        countries {
+            paged(first: 2, page: 2) { data { id pivot { id country_id } } paginatorInfo { total currentPage } }
+            totals: paged(first: 0, page: 3) { data { id } paginatorInfo { total lastPage } }
+            connection(first: 2, after: "Mg==") { edges { cursor node { id pivot { id } } } pageInfo { total hasNextPage } }
+        }
+    }"#;
+    assert_same_page(&app, &unbatched, query)
+        .await
+        .assert_json_path(
+            "data.countries.0.paged.data",
+            json!([
+                {"id": "3", "pivot": {"id": "8", "country_id": "1"}},
+                {"id": "2", "pivot": {"id": "4", "country_id": "1"}}
+            ]),
+        )
+        .assert_json_path("data.countries.0.connection.edges.1.node.id", "4")
+        .assert_json_path(
+            "data.countries.0.totals",
+            json!({"data": [], "paginatorInfo": {"total": 5, "lastPage": 0}}),
+        )
+        .assert_json_path(
+            "data.countries.1.paged",
+            json!({"data": [], "paginatorInfo": {"total": 1, "currentPage": 2}}),
+        )
+        .assert_json_path("data.countries.1.connection.pageInfo.total", 1)
+        .assert_json_path("data.countries.2.paged.paginatorInfo.total", 0)
+        .assert_json_path("data.countries.3.paged.paginatorInfo.total", 0);
+
+    // Check the actual plan as well as read counts. Both batching strategies use one read per page.
+    let reads = Arc::new(Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&reads);
+    app.scope(async || {
+        db::listen(move |info| {
+            if info.read {
+                recorded.lock().unwrap().push(info.sql.clone());
+            }
+        });
+    })
+    .await;
+    let trace = async |document: &str| {
+        assert_same_page(&app, &unbatched, document).await;
+        std::mem::take(&mut *reads.lock().unwrap())
+    };
+    let sql = trace(query).await;
+    assert_eq!(sql.len(), 7); // Countries and one layout + page per field.
+    assert_eq!(sql.iter().filter(|s| s.contains("json_group_array")).count(), 3);
+    assert!(!sql.iter().any(|s| s.contains("row_number() over")));
+
+    // Keep ranking for filters, ties and a pivot with the same physical keys.
+    let sql = trace(
+        "{ countries {
+            paged(first: 2, id: 2) { data { id } }
+            grouped(first: 2) { data { id } }
+            viaPivot(first: 2) { data { id } }
+        } }",
+    )
+    .await;
+    assert_eq!(sql.iter().filter(|s| s.contains("row_number() over")).count(), 3);
+
+    // Neither a partial index nor a same-named index on an unrelated temporary table qualifies.
+    for fixture in [&app, &unbatched] {
+        fixture
+            .scope(async || {
+                db::default_connection()?
+                    .query(
+                        "DROP INDEX by_author;
+                         CREATE INDEX partial_author ON articles(author_id) WHERE author_id < 0;
+                         CREATE INDEX by_id ON articles(id);
+                         CREATE TEMP TABLE drafts (author_id INTEGER);
+                         CREATE INDEX temp.by_id ON drafts(author_id);",
+                    )
+                    .unprepared()
+                    .await
+            })
+            .await
+            .unwrap();
+    }
+    let sql = trace(query).await;
+    assert_eq!(sql.iter().filter(|s| s.contains("row_number() over")).count(), 3);
 }
 
 #[laravel::test]

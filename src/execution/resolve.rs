@@ -1154,6 +1154,7 @@ async fn relation_field(
                 offset: (page - 1).saturating_mul(first),
                 limit: first + u64::from(simple),
                 include_total: !simple,
+                has_many_through: relation.kind == super::plan::RelationKind::HasManyThrough,
             };
             if let Some((rows, total)) = loader.loader().page(id, &value, &spec, partition, relation).await? {
                 return paginate_rows(context, rows, total, pagination, final_args);

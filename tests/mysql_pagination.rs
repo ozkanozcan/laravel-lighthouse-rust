@@ -6,9 +6,14 @@
 //! `LIGHTHOUSE_MYSQL_TEST_URL` set. These tests are ignored in normal suites so
 //! they never silently depend on a locally running database.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use laravel::config::database::ConnectionConfig;
 use laravel::db;
+use laravel::http::Request;
 use laravel::testing::prelude::*;
+use laravel_lighthouse::LighthouseServer;
 use laravel_lighthouse::{AssertsGraphQL, Lighthouse, LighthouseServiceProvider, MakesGraphQLRequests};
 use serde_json::json;
 
@@ -39,6 +44,10 @@ fn test_database_url() -> String {
 /// Builds an app against the explicitly guarded real-server URL. Fixture setup
 /// stays with each test so the batched and reference apps share the same rows.
 async fn mysql_app(provider: LighthouseServiceProvider, batching: &'static str) -> Application {
+    app_with_pool(provider, batching, 4).await
+}
+
+async fn app_with_pool(provider: LighthouseServiceProvider, batching: &'static str, size: u32) -> Application {
     let url = test_database_url();
     let app = Application::configure()
         .for_testing(env!("CARGO_MANIFEST_DIR"))
@@ -48,7 +57,7 @@ async fn mysql_app(provider: LighthouseServiceProvider, batching: &'static str) 
         .with_config(move |config, _| {
             config.database.default = "mysql_test".into();
             let mut connection = ConnectionConfig::new(url.clone());
-            connection.max_connections = 4;
+            connection.max_connections = size;
             config.database.add_connection("mysql_test", connection);
         })
         .with_env("LIGHTHOUSE_BATCHLOAD_RELATIONS", batching)
@@ -86,11 +95,48 @@ async fn assert_same_page(
     actual
 }
 
+async fn reads(app: &Application) -> Arc<AtomicUsize> {
+    let count = Arc::new(AtomicUsize::new(0));
+    let counter = count.clone();
+    app.scope(async move || {
+        db::listen(move |info| {
+            if info.read {
+                counter.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+    })
+    .await;
+    count
+}
+
+// Measure each relation and mode separately after schema discovery. Full response
+// equality alone also passes if every request falls back to one lookup per parent.
+async fn assert_batched(app: &Application, reference: &Application, fields: &[(&str, [&str; 3])]) {
+    let actual = reads(app).await;
+    let expected = reads(reference).await;
+    for (root, modes) in fields {
+        for (field, selection) in modes
+            .iter()
+            .zip(["data { id }", "data { id }", "edges { node { id } }"])
+        {
+            let query = format!("{{ {root} {{ {field}(first: 1) {{ {selection} }} }} }}");
+            assert_same_page(app, reference, &query).await;
+            let batch = actual.swap(0, Ordering::Relaxed);
+            let per_parent = expected.swap(0, Ordering::Relaxed);
+            // Root, metadata, optional unsigned link check and page.
+            assert!(
+                batch <= 4 && batch < per_parent,
+                "{root}.{field}: {batch} vs {per_parent} reads"
+            );
+        }
+    }
+}
+
 fn direct_provider() -> LighthouseServiceProvider {
     let lighthouse = Lighthouse::new().schema_sdl(
         r#"
         type Query {
-            users: [User!]! @all @orderBy(column: "id")
+            users(n: Int @where(key: "id", operator: "<=")): [User]! @all @orderBy(column: "id")
             posts: [Post!]! @all @orderBy(column: "id")
         }
         type User {
@@ -101,6 +147,8 @@ fn direct_provider() -> LighthouseServiceProvider {
                 @orderBy(column: "id")
             simple: [Post!]! @hasMany(type: SIMPLE, scopes: ["published"]) @orderBy(column: "id", direction: DESC)
             connection: [Post!]! @hasMany(type: CONNECTION, scopes: ["published"]) @orderBy(column: "id")
+            unsorted: [Post!]! @hasMany(type: PAGINATOR)
+            tagged(tag: String @whereJsonContains(key: "tags")): [Post!] @hasMany(type: PAGINATOR) @orderBy(column: "id")
             ambiguous: [Post!]! @hasMany(type: PAGINATOR, scopes: ["published"]) @orderBy(column: "votes")
             comments(trashed: Trashed @trashed): [Comment!]! @morphMany(morphName: "commentable", type: PAGINATOR, scopes: ["published"]) @orderBy(column: "id")
             simpleComments(trashed: Trashed @trashed): [Comment!]! @morphMany(morphName: "commentable", type: SIMPLE, scopes: ["published"]) @orderBy(column: "id")
@@ -139,11 +187,13 @@ async fn create_direct_fixture() -> laravel::Result<()> {
             published BOOLEAN NOT NULL, deleted_at DATETIME,
             INDEX comments_by_morph (commentable_type, commentable_id, id)
         )",
-        "INSERT INTO users VALUES (1, '7'), (2, '007'), (3, NULL), (4, NULL), (5, NULL), (6, NULL)",
+        "INSERT INTO users VALUES (1, '7'), (2, '007'), (3, NULL), (4, NULL), (5, NULL), (6, NULL), (7, NULL), (8, NULL), (9, NULL), (10, NULL)",
         "INSERT INTO posts VALUES
             (1, 1, 5, TRUE, NULL), (2, 1, 10, TRUE, NULL),
             (3, 1, 15, FALSE, NULL), (4, 1, 20, TRUE, '2026-03-01 00:00:00'),
             (5, 2, 5, TRUE, NULL), (6, 7, 5, TRUE, NULL), (7, 2, 5, TRUE, NULL)",
+        "ALTER TABLE posts ADD tags TEXT",
+        "UPDATE posts SET tags = CASE id WHEN 1 THEN '[1]' WHEN 5 THEN 'bad json' END",
         "INSERT INTO comments (id, body, commentable_id, commentable_type, published, deleted_at) VALUES
             (1, 'user first', 1, 'user', TRUE, NULL), (2, 'post first', 1, 'post', TRUE, NULL),
             (3, 'user second', 1, 'user', TRUE, NULL), (4, 'user hidden', 1, 'user', FALSE, NULL),
@@ -196,9 +246,34 @@ async fn direct_relation_pages_match_the_real_server_reference() {
         .assert_json_path("data.users.2.numericLookup.data", json!([]))
         .assert_json_path("data.posts.0.comments.paginatorInfo.total", 2);
 
-    use laravel::http::Request;
-    use laravel_lighthouse::LighthouseServer;
+    assert_batched(
+        &batched,
+        &unbatched,
+        &[
+            ("users", ["paged", "simple", "connection"]),
+            ("users", ["comments", "simpleComments", "connectionComments"]),
+        ],
+    )
+    .await;
+    // JSON errors must stay on the original parent, even for an otherwise batchable order.
+    let tagged = r#"{ users { id tagged(tag: "one", first: 1) { data { id } } } }"#;
+    let actual = batched.graphql(tagged).await.json();
+    assert_eq!(actual, unbatched.graphql(tagged).await.json());
+    if test_database_url().starts_with("mysql://") {
+        assert_eq!(actual["errors"][0]["path"], json!(["users", 1, "tagged"]));
+        assert!(actual["data"]["users"][0]["tagged"].is_object(), "{actual}");
+    }
+    let count = reads(&batched).await;
+    for field in ["unsorted", "ambiguous"] {
+        let q = format!("{{ users {{ {field}(first: 1) {{ data {{ id }} }} }} }}");
+        assert_same_page(&batched, &unbatched, &q).await;
+        assert!(count.swap(0, Ordering::Relaxed) >= 21);
+    }
+    assert_batch_sizes(&batched, &unbatched).await;
+    assert_transaction(&batched).await;
+}
 
+async fn assert_transaction(batched: &Application) {
     // The loader must not leave the caller’s transaction to read the page.
     let (server, context) = batched
         .scope(async || {
@@ -209,22 +284,68 @@ async fn direct_relation_pages_match_the_real_server_reference() {
         })
         .await
         .unwrap();
-    let inside = batched
+    let rollback = batched
         .scope(async || {
+            db::listen(|info| {
+                if info.read && info.sql.contains("from `posts`") && info.sql.contains("order by") {
+                    assert_eq!(info.connection, "mysql_test");
+                    assert!(info.joined_transaction);
+                    assert!(!info.sql.contains("__lighthouse_"));
+                }
+            });
             db::transaction(async |_| {
                 db::table("posts")
                     .insert(db::values! { user_id: 3, votes: 1, published: true })
                     .await?;
-                Ok(server
+                let inside = server
                     .execute(
-                        "{ users { id paged(first: 1) { data { id } paginatorInfo { total } } } }",
+                        "{ users(n: 6) { id paged(first: 1) { data { id } paginatorInfo { total } } } }",
                         context,
                     )
-                    .await)
+                    .await;
+                assert_eq!(inside["data"]["users"][2]["paged"]["paginatorInfo"]["total"], 1);
+                Err::<(), laravel::Error>(std::io::Error::other("roll back the fixture").into())
             })
             .await
         })
         .await
+        .unwrap_err();
+    assert_eq!(rollback.to_string(), "roll back the fixture");
+    assert!(
+        !batched
+            .scope(async || db::table("posts").filter(db::col("user_id").eq(3)).exists().await)
+            .await
+            .unwrap()
+    );
+}
+
+async fn assert_batch_sizes(batched: &Application, reference: &Application) {
+    batched
+        .scope(async || {
+            let db = db::default_connection()?;
+            db.query(
+                "INSERT INTO users (id) WITH RECURSIVE seq(i) AS (SELECT 11 UNION ALL
+                  SELECT i+1 FROM seq WHERE i<1001) SELECT i FROM seq",
+            )
+            .unprepared()
+            .await?;
+            db.query("INSERT INTO posts (id, user_id, votes, published) VALUES (8,1000,1,1),(9,1001,1,1)")
+                .unprepared()
+                .await?;
+            Ok::<_, laravel::Error>(())
+        })
+        .await
         .unwrap();
-    assert_eq!(inside["data"]["users"][2]["paged"]["paginatorInfo"]["total"], 1);
+    let count = reads(batched).await;
+    for (n, budget) in [(1, 3), (4, 9), (20, 3), (100, 6), (1000, 6), (1001, 8)] {
+        for page in [1, 15] {
+            let query = format!(
+                "{{ users(n: {n}) {{ id paged(first: 2, page: {page}) {{ data {{ id }} paginatorInfo {{ total }} }} }} }}"
+            );
+            let result = assert_same_page(batched, reference, &query).await;
+            assert_eq!(result.json()["data"]["users"].as_array().unwrap().len(), n);
+            let reads = count.swap(0, Ordering::Relaxed);
+            assert!(reads <= budget, "{reads} reads for {n} parents on page {page}");
+        }
+    }
 }

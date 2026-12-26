@@ -1,6 +1,6 @@
 //! MySQL coverage for paginated pivot and through relations.
 
-use super::{assert_same_page, mysql_app};
+use super::{app_with_pool, assert_batched, assert_same_page, mysql_app};
 use laravel::db;
 use laravel_lighthouse::{Lighthouse, LighthouseServiceProvider};
 use serde_json::json;
@@ -166,6 +166,21 @@ async fn pivot_and_through_pages_match_the_real_server_reference() {
         .assert_json_path("data.tags.1.secondConnectionPost.edges.0.node.id", "11")
         .assert_json_path("data.tags.3.posts.paginatorInfo.total", 0);
 
+    assert_batched(
+        &batched,
+        &unbatched,
+        &[
+            ("parents", ["roles", "simpleRoles", "connectionRoles"]),
+            (
+                "parents",
+                ["throughPosts", "simpleThroughPosts", "connectionThroughPosts"],
+            ),
+            ("posts", ["tags", "simpleTags", "connectionTags"]),
+            ("tags", ["posts", "simplePosts", "connectionPosts"]),
+        ],
+    )
+    .await;
+
     // Duplicate pivot rows must still represent separate page entries and keep their own payload.
     batched
         .scope(async || {
@@ -194,4 +209,30 @@ async fn pivot_and_through_pages_match_the_real_server_reference() {
     let mut labels = ["roles", "next"].map(|field| first[field]["data"][0]["pivot"]["label"].as_str().unwrap());
     labels.sort();
     assert_eq!(labels, ["p1-r1", "p1-r1-duplicate"]);
+
+    // A temporary link table can hide the integer column from the layout
+    // check. In SQL '01' matches 1, but PivotRows preserves the text key.
+    let shadow = app_with_pool(provider(), "true", 1).await;
+    let individual = app_with_pool(provider(), "false", 1).await;
+    for app in [&shadow, &individual] {
+        app.scope(async || {
+            let db = db::default_connection()?;
+            db.query("CREATE TEMPORARY TABLE via_memberships (parent_id BIGINT, role_id VARCHAR(8), label TEXT)")
+                .unprepared()
+                .await?;
+            db.query("INSERT INTO via_memberships VALUES (1, '01', 'shadow')")
+                .unprepared()
+                .await?;
+            Ok::<_, laravel::Error>(())
+        })
+        .await
+        .unwrap();
+    }
+    assert_same_page(
+        &shadow,
+        &individual,
+        "{ parents { roles(first: 1) { data { id } paginatorInfo { total } } } }",
+    )
+    .await
+    .assert_json_path("data.parents.0.roles.data", json!([]));
 }

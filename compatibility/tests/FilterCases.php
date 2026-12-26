@@ -53,6 +53,7 @@ final class FilterCases
         $notesByNullLabel = 'query ($isNull: Boolean) { notes: notesByNullLabel(isNull: $isNull) { id label } }';
         $limitedNotes = 'query ($take: Int) { notes: limitedNotes(take: $take) { id label } }';
         $orderedNotes = 'query ($order: [OrderByClause!]) { notes: orderedNotes(orderBy: $order) { id label } }';
+        $notesByScope = 'query ($unscoped: Boolean) { notes: notesByScope(unscoped: $unscoped) { id label } }';
         $notesByDeletion = 'query ($trashed: Trashed) { notes: notesByDeletion(trashed: $trashed) { id label } }';
         $searchedNotes = 'query ($term: String) { notes: searchedNotes(term: $term) { id label } }';
         $notesByTag = 'query ($tag: String) { notes: notesByTag(tag: $tag) { id label } }';
@@ -104,6 +105,19 @@ final class FilterCases
                 '{ notes: notesWithLabel(ids: [22, 33, 55], trashed: ONLY) { id label } }',
                 [],
                 [$deletedBlue],
+            ),
+
+            '@withoutGlobalScopes without an argument keeps SoftDeletingScope' => $case(
+                '{ notes: notesByScope { id label } }', [], $all,
+            ),
+            '@withoutGlobalScopes with an omitted variable keeps SoftDeletingScope' => $case($notesByScope, [], $all),
+            '@withoutGlobalScopes with null keeps SoftDeletingScope' => $case($notesByScope, ['unscoped' => null], $all),
+            '@withoutGlobalScopes with false keeps SoftDeletingScope' => $case($notesByScope, ['unscoped' => false], $all),
+            '@withoutGlobalScopes with a true variable removes SoftDeletingScope' => $case(
+                $notesByScope, ['unscoped' => true], $withTrashed,
+            ),
+            '@withoutGlobalScopes with a true literal removes SoftDeletingScope' => $case(
+                '{ notes: notesByScope(unscoped: true) { id label } }', [], $withTrashed,
             ),
 
             '@eq with null selects unlabeled notes' => $case($byLabel, ['label' => null], [$unlabeled]),

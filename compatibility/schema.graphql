@@ -123,6 +123,10 @@ type Query {
         @all
         @orderBy(column: "id", direction: ASC)
 
+    notesByScope(
+        unscoped: Boolean @withoutGlobalScopes(names: ["Illuminate\\Database\\Eloquent\\SoftDeletingScope"])
+    ): [Note!]! @all @orderBy(column: "id", direction: ASC)
+
     notesByDeletion(trashed: Trashed = WITH @trashed): [Note!]!
         @all
         @orderBy(column: "id", direction: ASC)

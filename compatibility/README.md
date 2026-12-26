@@ -22,6 +22,8 @@ Each case boots a fresh Laravel app on each side with its own in-memory SQLite
 database. Both use [the same schema](schema.graphql), [initial rows](notes.sql)
 and GraphQL request.
 
+See [directive coverage](COVERAGE.md) for the list of directives these requests reach or miss.
+
 ## What the tests check
 
 All reads check that every note stays unchanged, even when a query returns an error.
@@ -54,8 +56,9 @@ Run `composer test -- --filter test_model_read` for the following groups.
   for these comparisons. Rust integration tests measure SQL reads separately.
 
 The [filter queries](tests/FilterCases.php) compare ordered IDs and labels.
-Two queries check that `@orderBy` sorts each note's comments by descending ID
-with and without `@lazyLoad`.
+They check that `@orderBy` sorts each note's comments by descending ID with
+and without `@lazyLoad`. A separate `@rename` field exposes the preloaded
+comments so the test can check their parent IDs without relying on their order.
 
 The filter cases cover omitted variables, explicit nulls,
 defaults, combined filters and single values passed to list arguments.

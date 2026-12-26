@@ -21,6 +21,8 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 
+- SQLite can use an index for unfiltered `@hasManyThrough` paginator and connection pages ordered by
+  the related integer primary key, avoiding a full ranking of every parent's matches.
 - A model `@aggregate(function: SUM)` with no matching rows returns `0`, as PHP Lighthouse does. An empty
   relation sum still returns `null`.
 - With `first: 0`, a paginator or connection reports `lastPage: 0` and echoes the requested `currentPage`.

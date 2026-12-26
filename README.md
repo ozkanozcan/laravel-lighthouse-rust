@@ -652,10 +652,15 @@ For `@belongsToMany`, `@hasManyThrough`, `@morphToMany` and `@morphedByMany`, SQ
 tables before paging the matching links. Two links to the same record count twice and keep their
 own `pivot` attributes. A tie affecting a visible row or a join key that SQLite matches differently
 from the loader triggers the original queries only for that parent. If the table layout itself is
-unsuitable, the whole group uses the original queries. The batch ranks every matching link of every
-parent before it pages, so a `PAGINATOR` or `CONNECTION` field whose parents each have thousands of
-matches can be slower than the original queries. `SIMPLE` keeps the original queries when an index
-on the join key can serve them.
+unsuitable, the whole group uses the original queries. `SIMPLE` keeps the original queries when an
+index on the join key can serve them.
+
+For an unfiltered `@hasManyThrough` paginator or connection, SQLite can count matches and pick page
+IDs in one batch without ranking every match. For example, for countries with posts through users,
+index `posts(user_id)` and order by `posts.id` alone. This requires integer keys, with `users.id` and
+`posts.id` declared as `INTEGER PRIMARY KEY`, and neither table using soft deletes. Other pivot and
+through batches rank all matching links before paging, which can be slower than the original
+queries for parents with thousands of matches.
 
 Views, tables without an accessible rowid and tables with virtual generated columns also use the
 original queries. Fewer queries do not always mean lower latency. Set `LIGHTHOUSE_BATCHLOAD_RELATIONS=false`

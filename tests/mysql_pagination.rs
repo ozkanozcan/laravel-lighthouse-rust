@@ -17,6 +17,8 @@ use laravel_lighthouse::LighthouseServer;
 use laravel_lighthouse::{AssertsGraphQL, Lighthouse, LighthouseServiceProvider, MakesGraphQLRequests};
 use serde_json::json;
 
+#[path = "mysql_pagination/probe.rs"]
+mod probe;
 #[path = "mysql_pagination/via.rs"]
 mod via;
 

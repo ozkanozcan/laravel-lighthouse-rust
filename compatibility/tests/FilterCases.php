@@ -43,6 +43,8 @@ final class FilterCases
         $titlePattern = 'query ($pattern: String) { notes(titlePattern: $pattern) { id label } }';
         $titleContains = 'query ($text: String) { notes(titleContains: $text) { id label } }';
         $idRange = 'query ($range: NoteIdRange) { notes(idRange: $range) { id label } }';
+        $outsideIdRange = 'query ($range: NoteIdRange) { notes(outsideIdRange: $range) { id label } }';
+        $hasComments = 'query ($filter: WhereConditions) { notes(hasComments: $filter) { id label } }';
         $byKey = 'query ($ids: [ID!]) { notes: notesWithLabel(ids: $ids) { id label } }';
         $byTrashed = 'query ($trashed: Trashed = WITH) { notes(trashed: $trashed) { id label } }';
         $scopedNotes = 'query ($label: String) { notes: scopedNotes(label: $label) { id label } }';
@@ -133,6 +135,33 @@ final class FilterCases
                 $idRange, ['range' => ['from' => 44, 'to' => 22]], [],
             ),
             '@whereBetween ignores a null range' => $case($idRange, ['range' => null], $all),
+
+            '@whereNotBetween excludes both endpoints' => $case(
+                $outsideIdRange, ['range' => ['from' => 22, 'to' => 44]], [$unlabeled],
+            ),
+            '@whereNotBetween keeps notes on both sides of the range' => $case(
+                $outsideIdRange, ['range' => ['from' => 12, 'to' => 43]], [$unlabeled, $green],
+            ),
+            '@whereNotBetween with reversed bounds keeps all active notes' => $case(
+                $outsideIdRange, ['range' => ['from' => 44, 'to' => 22]], $all,
+            ),
+            '@whereNotBetween ignores a null range' => $case($outsideIdRange, ['range' => null], $all),
+            '@whereNotBetween skips an omitted range variable' => $case($outsideIdRange, [], $all),
+
+            '@whereHasConditions skips an omitted filter variable' => $case($hasComments, [], $all),
+            '@whereHasConditions ignores a null filter' => $case($hasComments, ['filter' => null], $all),
+            '@whereHasConditions with an empty object selects notes with comments' => $case(
+                $hasComments, ['filter' => (object) []], [$unlabeled, $blue],
+            ),
+            '@whereHasConditions matches a comment by ID' => $case(
+                $hasComments, ['filter' => ['column' => 'id', 'operator' => 'EQ', 'value' => 103]], [$blue],
+            ),
+            '@whereHasConditions with no matching comments returns no notes' => $case(
+                $hasComments, ['filter' => ['column' => 'id', 'operator' => 'GT', 'value' => 104]], [],
+            ),
+            '@whereHasConditions returns each note once when several comments match' => $case(
+                $hasComments, ['filter' => ['column' => 'id', 'operator' => 'IN', 'value' => [102, 103]]], [$blue],
+            ),
 
             'Omitting IDs keeps the fixed @whereNotNull filter' => $case($byKey, [], $labeled),
             '@whereKey with null matches nothing' => $case($byKey, ['ids' => null], []),

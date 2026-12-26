@@ -87,6 +87,8 @@ type Query {
         titlePattern: String @like(key: "title")
         titleContains: String @like(key: "title", template: "%{}%")
         idRange: NoteIdRange @whereBetween(key: "id")
+        outsideIdRange: NoteIdRange @whereNotBetween(key: "id")
+        hasComments: _ @whereHasConditions(relation: "comments")
         labels: [String!] @in(key: "label")
         excludedLabels: [String!] @notIn(key: "label")
     ): [Note!]! @all @softDeletes @orderBy(column: "id", direction: ASC)

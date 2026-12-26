@@ -168,28 +168,15 @@ fn memberships(
         ))
 }
 
-pub(super) async fn load(
-    source: &LaravelSource,
-    mut query: QuerySpec,
-    pivot: HasPivot,
-    mut partition: Partition,
-) -> Result<Option<PartitionBatch>> {
-    if !simple_column(&pivot.query.table)
-        || !simple_column(&pivot.related_pivot_key)
-        || !simple_column(&pivot.related_key)
-    {
-        return Ok(None);
-    }
-    let Some(layout) = layout(&query, &pivot, &partition).await? else {
-        return Ok(None);
-    };
-    if partition.limit == 0 {
-        query.orders.clear();
-    }
-    let tables = source.tables(&[&query, &pivot.query]).await;
-    normalize_keys(&tables, &pivot.query.table, &mut partition);
-    let keys = serde_json::to_string(&partition.keys)?;
-    let members = memberships(&query, &pivot, &tables, &keys, &partition, &layout);
+fn ranked(
+    query: &QuerySpec,
+    pivot: &HasPivot,
+    tables: &Tables,
+    keys: &str,
+    partition: &Partition,
+    layout: &Layout,
+) -> Builder {
+    let members = memberships(query, pivot, tables, keys, partition, layout);
     let offset = partition.offset;
     let end = offset + partition.limit;
     let visible = col("page.position").gt(offset) & col("page.position").le(end);
@@ -202,8 +189,7 @@ pub(super) async fn load(
         visible.clone() | (col("page.exact").eq(0) & col("page.position").eq(1))
     };
     // Keep placeholder rows for totals, without loading their model or link payloads.
-    let keys = keys.as_str();
-    let page = db::table(db::raw!("json_each({keys}) as parents"))
+    db::table(db::raw!("json_each({keys}) as parents"))
         .join(db::sub(members, "page"), col("page.fk").eq(db::raw!("+parents.value")))
         .left_join(
             format!("{} as model", query.table).as_str(),
@@ -225,7 +211,31 @@ pub(super) async fn load(
             "links.*",
         ))
         .order_by(col("parents.key"))
-        .order_by(col("page.position"));
+        .order_by(col("page.position"))
+}
+
+pub(super) async fn load(
+    source: &LaravelSource,
+    mut query: QuerySpec,
+    pivot: HasPivot,
+    mut partition: Partition,
+) -> Result<Option<PartitionBatch>> {
+    if !simple_column(&pivot.query.table)
+        || !simple_column(&pivot.related_pivot_key)
+        || !simple_column(&pivot.related_key)
+    {
+        return Ok(None);
+    }
+    let Some(layout) = layout(&query, &pivot, &partition).await? else {
+        return Ok(None);
+    };
+    if partition.limit == 0 {
+        query.orders.clear();
+    }
+    let tables = source.tables(&[&query, &pivot.query]).await;
+    normalize_keys(&tables, &pivot.query.table, &mut partition);
+    let keys = serde_json::to_string(&partition.keys)?;
+    let page = ranked(&query, &pivot, &tables, &keys, &partition, &layout);
     if page.to_sql()?.bindings().len() > MAX_BINDINGS {
         return Ok(None);
     }

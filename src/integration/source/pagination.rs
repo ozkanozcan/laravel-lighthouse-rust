@@ -149,6 +149,12 @@ fn indexed(query: &QuerySpec, tables: &Tables, partition: &Partition, keys: &str
         return pages;
     }
 
+    let ids = indexed_ids(query, tables, parent, start, limit);
+    pages.add_select([ids.alias("ids")])
+}
+
+// Both direct and through pages pick ordered rowids before loading the model columns.
+fn indexed_ids(query: &QuerySpec, tables: &Tables, parent: db::Condition, start: u64, limit: u64) -> db::Expr {
     let mut page = builder(query, tables, true)
         .filter(parent)
         .select([col("_rowid_").alias("__lighthouse_id")])
@@ -157,8 +163,7 @@ fn indexed(query: &QuerySpec, tables: &Tables, partition: &Partition, keys: &str
     for order in &query.orders {
         page = page.add_select([order.column.as_str()]);
     }
-    let ids = db::table(db::sub(page, "picked")).select([rowids("__lighthouse_id", query)]);
-    pages.add_select([db::expr(ids).alias("ids")])
+    db::expr(db::table(db::sub(page, "picked")).select([rowids("__lighthouse_id", query)]))
 }
 
 // SQLite lets WHERE refer to SELECT aliases. Filter in a separate scope so

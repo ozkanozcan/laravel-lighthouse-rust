@@ -106,11 +106,10 @@ async fn results_that_do_not_fit_are_field_errors() {
             json!({ "data": null, "errors": [{ "path": ["requiredFraction"] }] }),
         ),
         // 3.5.2
-        failing("not a number", "notANumber", "")
-            .known_failure("crate: a Float that is not finite becomes null without an error"),
-        failing("object for a string", "objectAsString", "").known_failure("String returns any value"), // 3.5.3
-        failing("unknown enum value", "unknownColor", ""),                                              // 3.9
-        failing("custom scalar", "brokenShout", ""),                                                    // 3.5
+        failing("not a number", "notANumber", ""),
+        failing("object for a string", "objectAsString", ""), // 3.5.3
+        failing("unknown enum value", "unknownColor", ""),    // 3.9
+        failing("custom scalar", "brokenShout", ""),          // 3.5
         // 6.4.3
         failing("no list for a list", "leafAsList", ""),
         failing("a list for a leaf", "listAsLeaf", ""),
@@ -122,8 +121,7 @@ async fn results_that_do_not_fit_are_field_errors() {
             Value::Null,
             None,
             json!({ "data": { "colors": ["RED", null, "BLUE"] }, "errors": [{ "path": ["colors", 1] }] }),
-        )
-        .known_failure("crate: an item that does not fit fails the whole list"),
+        ),
     ])
     .await;
 }

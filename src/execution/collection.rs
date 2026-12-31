@@ -8,12 +8,16 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use super::analysis::{self, Fragments};
 use super::merging::{self, Budget, CheckedFields};
-use crate::engine::extensions::ResolveInfo;
+use crate::engine::extensions::{
+    Extension, ExtensionContext, ExtensionFactory, NextExecute, NextParseQuery, ResolveInfo,
+};
 use crate::engine::parser::types::{
     DocumentOperations, ExecutableDocument, Field, FragmentDefinition, FragmentSpread, OperationDefinition, Selection,
     SelectionSet, TypeCondition,
 };
-use crate::engine::{Context, Name, Pos, Positioned, QueryPathSegment, ServerError, Variables};
+use crate::engine::{
+    Context, Name, Pos, Positioned, QueryPathSegment, Response, ServerError, ServerResult, Value, Variables,
+};
 use crate::schema::{Document, Kind};
 use crate::selection::{Occurrence, SelectionLookup};
 use crate::{Location, SelectionField};
@@ -22,6 +26,95 @@ use crate::{Location, SelectionField};
 /// Bound the work on expanded branches separately from the original query's complexity.
 pub(super) const MAX_COLLECTION_WORK: usize = 1_000_000;
 type Checked<T> = Result<T, Box<ServerError>>;
+
+/// Root queries complete concurrently; only their final response map needs ordering. The engine
+/// already completes nested objects serially, using their actual concrete runtime type.
+pub(super) struct RootOrderFactory;
+
+impl ExtensionFactory for RootOrderFactory {
+    fn create(&self) -> Arc<dyn Extension> {
+        Arc::new(RootOrder::default())
+    }
+}
+
+#[derive(Default)]
+struct RootOrder {
+    parsed: Mutex<Option<(ExecutableDocument, Variables)>>,
+}
+
+fn root_order(document: &ExecutableDocument, name: Option<&str>, variables: &Variables) -> HashMap<Name, usize> {
+    let mut order = HashMap::new();
+    if let Some(operation) = analysis::operation(document, name) {
+        analysis::fields(
+            &operation.selection_set.node,
+            analysis::root_type(operation.ty),
+            &document.fragments,
+            Some(variables),
+            |selected, active| {
+                if active.is_some() {
+                    let rank = order.len();
+                    order
+                        .entry(selected.field.node.response_key().node.clone())
+                        .or_insert(rank);
+                }
+            },
+        );
+    }
+    order
+}
+
+fn order_root(data: &mut Value, order: &HashMap<Name, usize>) {
+    if let Value::Object(fields) = data {
+        // Ranks are first active response-key occurrences, not source positions or key names.
+        // A stable sort retains any unrecognized keys without changing values or nested objects.
+        fields.sort_by_key(|key, _| order.get(key).copied().unwrap_or(usize::MAX));
+    }
+}
+
+#[crate::engine::async_trait]
+impl Extension for RootOrder {
+    async fn parse_query(
+        &self,
+        ctx: &ExtensionContext<'_>,
+        query: &str,
+        variables: &Variables,
+        next: NextParseQuery<'_>,
+    ) -> ServerResult<ExecutableDocument> {
+        let document = next.run(ctx, query, variables).await?;
+        if ctx.data_opt::<Collected>().is_none() {
+            *self.parsed.lock().unwrap_or_else(PoisonError::into_inner) = Some((document.clone(), variables.clone()));
+        }
+        Ok(document)
+    }
+
+    async fn execute(
+        &self,
+        ctx: &ExtensionContext<'_>,
+        operation_name: Option<&str>,
+        next: NextExecute<'_>,
+    ) -> Response {
+        let parsed = self.parsed.lock().unwrap_or_else(PoisonError::into_inner).take();
+        let order = ctx
+            .data_opt::<Collected>()
+            .map(|plan| {
+                plan.roots
+                    .iter()
+                    .enumerate()
+                    .map(|(rank, field)| (Name::new(field.response_key()), rank))
+                    .collect()
+            })
+            .unwrap_or_else(|| {
+                parsed.map_or_else(HashMap::new, |(document, variables)| {
+                    root_order(&document, operation_name, &variables)
+                })
+            });
+        // Stay outside null propagation so inserted null fields are ordered too. Never wrap or
+        // sequence resolver futures: the engine retains its existing query concurrency.
+        let mut response = next.run(ctx, operation_name).await;
+        order_root(&mut response.data, &order);
+        response
+    }
+}
 
 /// Ordinary selections are already grouped. Let the engine run them directly, in a single pass.
 pub(super) fn needed(schema: &Document, operation: &OperationDefinition, fragments: &Fragments) -> bool {
@@ -541,6 +634,142 @@ mod tests {
                     assert!(Arc::ptr_eq(&selection.occurrences()[0], &seen[key][0].occurrences()[0]));
                 }
             }
+        }
+    }
+
+    #[test]
+    fn root_ranks_follow_active_spread_encounters_not_source_positions() {
+        let document = crate::engine::parser::parse_query(
+            r#"
+            fragment Early on Query { second: one first: one }
+            query Other { other: one }
+            query Chosen($hide: Boolean!) {
+                gone: one @skip(if: $hide)
+                first: one
+                ...Early @include(if: false)
+                ...Early
+            }
+            "#,
+        )
+        .unwrap();
+        let mut variables = Variables::default();
+        variables.insert(Name::new("hide"), crate::engine::Value::Boolean(true));
+        assert_eq!(
+            root_order(&document, Some("Chosen"), &variables),
+            HashMap::from([(Name::new("first"), 0), (Name::new("second"), 1)])
+        );
+        assert_eq!(
+            root_order(&document, Some("Other"), &variables),
+            HashMap::from([(Name::new("other"), 0)])
+        );
+    }
+
+    #[test]
+    fn root_reordering_preserves_nulls_nested_values_and_unrecognized_keys() {
+        let original = json!({ "late": { "b": 2, "a": 1 }, "early": null, "extra_one": 3, "extra_two": 4 });
+        let mut value = super::super::value::to_value(original.clone());
+        let order = HashMap::from([(Name::new("early"), 0), (Name::new("late"), 1)]);
+        order_root(&mut value, &order);
+        let ordered = super::super::value::to_json(value);
+        assert_eq!(ordered, original);
+        assert_eq!(
+            ordered
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            ["early", "late", "extra_one", "extra_two"]
+        );
+        assert_eq!(
+            ordered["late"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            ["b", "a"]
+        );
+        let mut null = crate::engine::Value::Null;
+        order_root(&mut null, &order);
+        assert_eq!(null, crate::engine::Value::Null);
+    }
+
+    #[test]
+    fn collected_root_keys_keep_the_first_alias_and_merge_children() {
+        let schema = Document::parse("type Query { one: Int box: Box } type Box { a: Int b: Int }").unwrap();
+        let mut document = crate::engine::parser::parse_query(
+            "fragment Later on Query { a: one } query { z: one box { a } z: one box { b } ...Later }",
+        )
+        .unwrap();
+        let plan = Collected::new(
+            &schema,
+            &mut document,
+            None,
+            &Variables::default(),
+            &Budget::new(MAX_COLLECTION_WORK),
+        )
+        .unwrap();
+        assert_eq!(
+            plan.roots.iter().map(SelectionField::response_key).collect::<Vec<_>>(),
+            ["z", "box", "a"]
+        );
+        assert_eq!(
+            plan.roots[1]
+                .selection_set()
+                .iter()
+                .map(SelectionField::response_key)
+                .collect::<Vec<_>>(),
+            ["a", "b"]
+        );
+    }
+
+    #[tokio::test]
+    async fn root_ordering_preserves_query_concurrency_for_direct_and_prepared_requests() {
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let slow_barrier = Arc::clone(&barrier);
+        let graphql = GraphQL::build(
+            Lighthouse::new()
+                .schema_sdl("type Query { slow: Int @field(resolver: \"Slow\") fast: Int @field(resolver: \"Fast\") }")
+                .resolver("Slow", move |_| {
+                    let barrier = Arc::clone(&slow_barrier);
+                    async move {
+                        let _wait = barrier.wait().await;
+                        Ok(json!(10))
+                    }
+                })
+                .resolver("Fast", move |_| {
+                    let barrier = Arc::clone(&barrier);
+                    async move {
+                        let _wait = barrier.wait().await;
+                        Ok(json!(1))
+                    }
+                }),
+        )
+        .unwrap();
+        for prepared in [false, true] {
+            let context = crate::Context::new(Arc::new(NoData));
+            let response = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                if prepared {
+                    graphql.prepare("{ slow fast }", context).await.unwrap().execute().await
+                } else {
+                    graphql.execute("{ slow fast }", context).await
+                }
+            })
+            .await
+            .expect("root query resolvers must reach the barrier concurrently");
+            assert_eq!(response.data, json!({ "slow": 10, "fast": 1 }));
+            assert!(response.errors.is_empty());
+            assert_eq!(
+                response
+                    .data
+                    .as_object()
+                    .unwrap()
+                    .keys()
+                    .map(String::as_str)
+                    .collect::<Vec<_>>(),
+                ["slow", "fast"]
+            );
         }
     }
 

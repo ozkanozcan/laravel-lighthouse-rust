@@ -61,7 +61,9 @@ pub(super) fn check(
 ) -> (Vec<InvalidUsage>, bool) {
     let mut errors = Vec::new();
     let mut arguments = BTreeMap::new();
-    let values = values.filter(|_| document.operations.iter().len() > 1);
+    let shape_values = values;
+    let single_operation = document.operations.iter().len() == 1;
+    let values = values.filter(|_| !single_operation);
     // Operations are stored in a hash map. Source order decides which errors fit within the limit.
     let mut operations: Vec<_> = document.operations.iter().collect();
     operations.sort_by_key(|(_, operation)| operation.pos);
@@ -70,16 +72,15 @@ pub(super) fn check(
             break;
         }
         let definitions = &operation.node.variable_definitions;
-        if definitions.is_empty() {
-            continue;
-        }
+        let is_selected = name.map(Name::as_str) == selected || (selected.is_none() && single_operation);
         let mut checker = Checker {
             schema,
             variables: definitions.iter().map(|def| (&def.node.name.node, def)).collect(),
             errors: &mut errors,
             arguments: &mut arguments,
             values,
-            selected: name.map(Name::as_str) == selected,
+            shape_values: shape_values.filter(|_| is_selected),
+            selected: is_selected,
         };
         checker.operation(&operation.node, &document.fragments);
     }
@@ -121,6 +122,7 @@ struct Checker<'a, 'e> {
     errors: &'e mut Vec<InvalidUsage>,
     arguments: &'e mut BTreeMap<Pos, Argument<'a>>,
     values: Option<&'e Variables>,
+    shape_values: Option<&'e Variables>,
     selected: bool,
 }
 
@@ -195,9 +197,26 @@ impl<'a> Checker<'a, '_> {
         named: bool,
     ) {
         for (name, value) in arguments {
-            if let Some(input) = inputs.get(name.node.as_str())
-                && let Some(supplied) = self.value(value, input)
-            {
+            if self.errors.len() == MAX_ERRORS {
+                return;
+            }
+            let Some(input) = inputs.get(name.node.as_str()) else {
+                continue;
+            };
+            if !valid_shape(self.schema, &input.ty, &value.node, self.shape_values, false) {
+                self.errors.push(InvalidUsage {
+                    error: ServerError::new(
+                        format!(
+                            r#"Invalid value for argument "{}", expected type "{}""#,
+                            input.name, input.ty
+                        ),
+                        None,
+                    ),
+                    argument: name.pos,
+                    occurrence: None,
+                });
+            }
+            if let Some(supplied) = self.value(value, input) {
                 self.arguments
                     .entry(name.pos)
                     .or_insert(Argument {
@@ -281,6 +300,55 @@ impl<'a> Checker<'a, '_> {
                 occurrence,
             });
         }
+    }
+}
+
+/// Check only the shapes the engine loses or omits. Scalar callbacks, required fields,
+/// unknown fields and enum membership still belong to its existing validation pass.
+fn valid_shape(
+    schema: &Registry,
+    ty: &str,
+    value: &QueryValue,
+    values: Option<&Variables>,
+    variable_value: bool,
+) -> bool {
+    if !matches!(
+        schema.types.get(MetaTypeName::concrete_typename(ty)),
+        Some(MetaType::Enum { .. } | MetaType::InputObject { .. })
+    ) {
+        return true;
+    }
+    if let QueryValue::Variable(name) = value {
+        return values
+            .and_then(|values| values.get(name))
+            .is_none_or(|value| valid_shape(schema, ty, &value.clone().into_value(), None, true));
+    }
+    if matches!(value, QueryValue::Null) {
+        return true;
+    }
+    let ty = MetaTypeName::create(ty).unwrap_non_null();
+    if let MetaTypeName::List(item) = ty {
+        return match value {
+            QueryValue::List(items) => items
+                .iter()
+                .all(|value| valid_shape(schema, item, value, values, variable_value)),
+            _ => valid_shape(schema, item, value, values, variable_value),
+        };
+    }
+    let MetaTypeName::Named(name) = ty else { return true };
+    match schema.types.get(name) {
+        Some(MetaType::Enum { .. }) => variable_value || !matches!(value, QueryValue::String(_)),
+        Some(MetaType::InputObject { input_fields, .. }) => {
+            let QueryValue::Object(fields) = value else {
+                return false;
+            };
+            fields.iter().all(|(name, value)| {
+                input_fields
+                    .get(name.as_str())
+                    .is_none_or(|field| valid_shape(schema, &field.ty, value, values, variable_value))
+            })
+        }
+        _ => true,
     }
 }
 

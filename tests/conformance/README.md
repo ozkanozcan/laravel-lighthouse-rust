@@ -47,11 +47,5 @@ A reason that starts with `crate:` comes from code outside the engine. A new eng
 | --- | --- | --- | --- |
 | 3.5 | `query($v: Int) { args(int: $v) }` with `{"v": 1.0}` | `1` | the request is rejected |
 | 3.5.1 | `{ args(int: 2147483648) }`, also as a variable | request error | accepted |
-| 3.5.2 | `{ notANumber }`, a `Float` that resolves to `"NaN"` | field error | crate: `null` without an error |
-| 3.5.3 | `{ objectAsString }`, a `String` that resolves to an object | field error | the object |
-| 3.9 | `{ args(color: "RED") }` | request error | accepted |
-| 3.10 | `{ args(point: 1) }` | request error | the resolver receives `1` |
 | 6.4.1 | `query($v: Int = 3) { required(n: $v) one }` with `{"v": null}` | field error on `required` | the request is rejected |
-| 6.4.4 | `{ colors }`, a `[Color]` with one unknown value | that item is null | crate: the whole list is null |
 | 7.1 | `{ unknown }` | no `data` entry | crate: `data` is null |
-| 7.2.2 | `{ slow one }` where `slow` finishes last | `slow` comes first | `one` comes first |

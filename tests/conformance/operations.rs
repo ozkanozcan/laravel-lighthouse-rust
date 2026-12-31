@@ -221,7 +221,6 @@ async fn query_fields_may_finish_in_any_order() {
         "{ slow one box { slow a } }",
         json!({ "slow": 10, "one": 1, "box": { "slow": 10, "a": 1 } }),
     )
-    .known_failure("query fields appear in the order they finish")
     .resolves(&["slow", "one", "box", "slow"])])
     .await;
 }

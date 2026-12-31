@@ -512,6 +512,7 @@ impl GraphQL {
         let mutation = document.types.contains_key("Mutation").then_some("Mutation");
         let mut builder = Schema::build("Query", mutation, None)
             .limit_recursive_depth(expansion::MAX_RECURSIVE_DEPTH)
+            .extension(collection::RootOrderFactory)
             .extension(nulls::NullPropagationFactory(Arc::clone(&shared)));
         let tracks_missing_variables = plans.iter().any(|plan| {
             // `unsent_args` needs the omitted variables of every field with a spread argument.

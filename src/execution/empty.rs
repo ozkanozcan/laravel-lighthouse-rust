@@ -24,6 +24,7 @@ struct PathNode {
     items: HashMap<usize, PathNode>,
     null_indexes: HashSet<usize>,
     empty_object: bool,
+    error: Option<crate::Error>,
 }
 
 impl PathNode {
@@ -74,6 +75,12 @@ impl Completion {
         })
     }
 
+    pub(super) fn take_error(&self, path: &QueryPathNode<'_>) -> Option<crate::Error> {
+        let mut markers = self.0.get()?.lock().unwrap_or_else(PoisonError::into_inner);
+        markers.at(path)?.error.as_ref()?;
+        markers.at_mut(path).error.take()
+    }
+
     pub(super) fn contains_empty_object(&self, path: &QueryPathNode<'_>) -> bool {
         self.contains(path, |node| node.empty_object)
     }
@@ -122,6 +129,10 @@ impl<'a> Finder<'a> {
             },
             ..*self
         }
+    }
+
+    pub(super) fn error(&self, error: crate::Error) {
+        self.found.markers().at_mut(&self.path).error = Some(error);
     }
 
     pub(super) fn null_item(&self, index: usize) {

@@ -153,7 +153,7 @@ async fn literals_of_another_type_are_rejected() {
         rejected("int for a string", "string: 1"),    // 3.5.3
         rejected("int for a boolean", "boolean: 1"),  // 3.5.4
         rejected("float for an id", "id: 1.5"),       // 3.5.5
-        rejected("string for an enum", r#"color: "RED""#).known_failure("Enum accepts a string literal"), // 3.9
+        rejected("string for an enum", r#"color: "RED""#), // 3.9
         rejected("unknown enum value", "color: PINK"), // 3.9
         rejected("wrong list item", r#"ints: [1, "2"]"#), // 3.11
         rejected("null in a list of non-null", "strictInts: [1, null]"), // 3.12
@@ -210,7 +210,7 @@ async fn input_objects_are_coerced_field_by_field() {
         rejected("null for a required field", "{x: null}"),
         rejected("unknown field", "{x: 1, z: 1}"),
         rejected("wrong type inside", r#"{x: 1, inner: {x: "1"}}"#),
-        rejected("not an object", "1").known_failure("a scalar is accepted for an input object"),
+        rejected("not an object", "1"),
     ])
     .await;
 }

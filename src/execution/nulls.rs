@@ -87,6 +87,7 @@ fn serialize(codec: &ScalarCodec, domain: Value, non_null: bool) -> crate::Resul
 enum LeafSerializer<'a> {
     Codec(&'a ScalarCodec),
     Int,
+    String,
 }
 
 impl LeafSerializer<'_> {
@@ -94,6 +95,10 @@ impl LeafSerializer<'_> {
         match self {
             Self::Codec(codec) => serialize(codec, domain, non_null),
             Self::Int => serialize_int(domain),
+            Self::String => match domain {
+                Value::String(_) | Value::Null => Ok(domain),
+                _ => Err(crate::Error::internal("String result is not a valid string.")),
+            },
         }
     }
 }
@@ -198,7 +203,7 @@ impl Extension for NullPropagation {
 
         let non_null = info.return_type.ends_with('!');
         let return_type = info.return_type.trim_end_matches('!');
-        let int_scalar = !info.is_for_introspection && return_type == "Int";
+        let builtin = !info.is_for_introspection;
         // The engine runs these one after another, in the order of the operation.
         let root_mutation = node.parent.is_none() && info.parent_type == "Mutation";
         if root_mutation && self.state().stopped {
@@ -211,7 +216,11 @@ impl Extension for NullPropagation {
             .lighthouse
             .codec_for(&self.shared.document, return_type)
             .map(LeafSerializer::Codec)
-            .or_else(|| int_scalar.then_some(LeafSerializer::Int))
+            .or_else(|| match (builtin, return_type) {
+                (true, "Int") => Some(LeafSerializer::Int),
+                (true, "String") => Some(LeafSerializer::String),
+                _ => None,
+            })
             .map(|serializer| {
                 (
                     serializer,
@@ -219,13 +228,24 @@ impl Extension for NullPropagation {
                 )
             });
 
+        let float_position = (codec.is_none() && !info.is_for_introspection && return_type == "Float")
+            .then(|| info.field.alias.as_ref().map_or(info.field.name.pos, |alias| alias.pos));
+
         let selected = ctx
             .data_opt::<super::collection::Collected>()
             .and_then(|fields| fields.field(&info));
-        let future = next.run(ctx, info);
-        let mut outcome = match &selected {
-            Some(field) => super::collection::CURRENT.scope(field.clone(), future).await,
-            None => future.await,
+        let item_error = ctx
+            .data_opt::<Completion>()
+            .and_then(|completion| completion.take_error(node));
+        let mut outcome = if let Some(error) = item_error {
+            let position = field.alias.as_ref().map_or(field.name.pos, |alias| alias.pos);
+            Err(super::graphql_error(&self.shared, error, Some(*node)).into_server_error(position))
+        } else {
+            let future = next.run(ctx, info);
+            match &selected {
+                Some(field) => super::collection::CURRENT.scope(field.clone(), future).await,
+                None => future.await,
+            }
         };
         if let Ok(Some(value)) = &mut outcome
             && *value == Value::Null
@@ -247,6 +267,18 @@ impl Extension for NullPropagation {
                     outcome = Err(error.into_server_error(position));
                 }
             }
+        }
+
+        if let Some(position) = float_position
+            && let Ok(Some(Value::String(text))) = &outcome
+            && text.trim().parse::<f64>().is_ok_and(|number| !number.is_finite())
+        {
+            let error = super::graphql_error(
+                &self.shared,
+                crate::Error::internal("Float result is not finite."),
+                Some(*node),
+            );
+            outcome = Err(error.into_server_error(position));
         }
 
         let value = match outcome {

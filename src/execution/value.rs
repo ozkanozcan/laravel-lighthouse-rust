@@ -172,7 +172,13 @@ fn coerce_scalar(document: &Document, scalar: &str, json: Json) -> Value {
             .as_f64()
             .and_then(whole_int)
             .map_or_else(|| to_value(Json::Number(number.clone())), Value::from),
-        ("Float", Json::String(text)) => text.trim().parse::<f64>().map_or(Value::String(text), Value::from),
+        // Keep nonfinite text until completion can attach its leaf path.
+        ("Float", Json::String(text)) => text
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|number| number.is_finite())
+            .map_or(Value::String(text), Value::from),
         (other, Json::String(text)) => match date_scalar(document, other) {
             Some(kind) => Value::String(format_datetime(&text, kind).unwrap_or(text)),
             None => Value::String(text),
@@ -253,10 +259,22 @@ pub(crate) fn to_field_value(
                 )));
             }
 
+            let enum_item = matches!(item.nullable(), Ty::Named(name)
+                if document.get(name).is_some_and(|def| matches!(def.kind, Kind::Enum { .. })));
             let mut values = Vec::with_capacity(items.len());
             for (index, item_json) in items.into_iter().enumerate() {
                 let item_finder = finder.map(|finder| finder.item(index));
-                let value = to_field_value(shared, item, item_json, model, item_finder.as_ref())?;
+                let value = match (
+                    to_field_value(shared, item, item_json, model, item_finder.as_ref()),
+                    &item_finder,
+                ) {
+                    (Err(error), Some(finder)) if enum_item => {
+                        // Completion owns the item's error boundary, not the enclosing list resolver.
+                        finder.error(error);
+                        Some(FieldValue::NULL)
+                    }
+                    (result, _) => result?,
+                };
                 values.push(value.unwrap_or_else(|| {
                     if let Some(finder) = finder {
                         finder.null_item(index);

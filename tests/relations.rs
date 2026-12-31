@@ -1097,7 +1097,7 @@ async fn negative_relation_page_size_reports_an_error_for_every_parent() {
         assert_eq!(error["message"], message);
         assert_eq!(error["path"], json!(["posts", index, "remarks"]));
     }
-    assert!(body["data"].is_null());
+    assert_eq!(body.get("data"), Some(&serde_json::Value::Null));
 
     // The paginator field is non-null, so a nullable parent absorbs the error and its siblings still resolve.
     let response = app
@@ -2315,5 +2315,128 @@ async fn paginated_has_many_reports_sql_errors() {
         app.graphql(query)
             .await
             .assert_graphql_error_message("Internal server error");
+    }
+}
+
+#[laravel::test]
+async fn shared_pivot_pages_keep_global_and_soft_delete_visibility() {
+    use laravel::db::values;
+    use laravel_lighthouse::Lighthouse;
+    use laravel_lighthouse::query::{Condition, Operator};
+
+    for batching in ["true", "false"] {
+        let lighthouse = Lighthouse::new()
+            .model_table("Parent", "r03_parents", "id")
+            .model_table("Role", "r03_roles", "id")
+            .schema_sdl(
+                r#"type Query { parents: [Parent!]! @all @orderBy(column: "id") }
+                type Parent {
+                    id: ID!
+                    selected: [Role!]!
+                        @belongsToMany(type: PAGINATOR, table: "r03_memberships",
+                            foreignPivotKey: "parent_id", relatedPivotKey: "role_id")
+                        @orderBy(column: "id")
+                }
+                type Role { id: ID! pivot: Membership! }
+                type Membership { label: String! }"#,
+            )
+            .global_scope("Role", "visible", |query| {
+                query.filter(Condition::compare("visible", Operator::Eq, true));
+            });
+        let app = common::app_from(
+            common::configure_with(LighthouseServiceProvider::new(lighthouse))
+                .with_env("LIGHTHOUSE_BATCHLOAD_RELATIONS", batching)
+                .with_env("LIGHTHOUSE_DEBUG", "false"),
+        )
+        .await;
+        app.scope(async || {
+            let connection = db::default_connection()?;
+            connection
+                .schema()
+                .create("r03_parents", |table| {
+                    table.big_integer("id");
+                })
+                .await?;
+            connection
+                .schema()
+                .create("r03_roles", |table| {
+                    table.big_integer("id");
+                    table.boolean("visible");
+                    table.timestamp("deleted_at").nullable();
+                })
+                .await?;
+            connection
+                .schema()
+                .create("r03_memberships", |table| {
+                    table.big_integer("parent_id");
+                    table.big_integer("role_id");
+                    table.string("label");
+                })
+                .await?;
+            db::table("r03_parents")
+                .insert([
+                    values! { id: 1 },
+                    values! { id: 2 },
+                    values! { id: 3 },
+                    values! { id: 4 },
+                ])
+                .await?;
+            db::table("r03_roles")
+                .insert([
+                    values! { id: 10, visible: true, deleted_at: None::<String> },
+                    values! { id: 20, visible: false, deleted_at: None::<String> },
+                    values! { id: 30, visible: true, deleted_at: "2026-01-01 00:00:00" },
+                    values! { id: 40, visible: true, deleted_at: None::<String> },
+                    values! { id: 50, visible: true, deleted_at: None::<String> },
+                    values! { id: 60, visible: true, deleted_at: None::<String> },
+                ])
+                .await?;
+            db::table("r03_memberships")
+                .insert([
+                    values! { parent_id: 1, role_id: 10, label: "p1-r10" },
+                    values! { parent_id: 1, role_id: 20, label: "hidden-1" },
+                    values! { parent_id: 1, role_id: 30, label: "deleted-1" },
+                    values! { parent_id: 1, role_id: 40, label: "p1-r40" },
+                    values! { parent_id: 2, role_id: 20, label: "hidden-2" },
+                    values! { parent_id: 2, role_id: 30, label: "deleted-2" },
+                    values! { parent_id: 2, role_id: 40, label: "p2-r40" },
+                    values! { parent_id: 2, role_id: 50, label: "p2-r50" },
+                    values! { parent_id: 4, role_id: 20, label: "hidden-4" },
+                    values! { parent_id: 4, role_id: 30, label: "deleted-4" },
+                    values! { parent_id: 99, role_id: 60, label: "wrong-parent" },
+                ])
+                .await?;
+            Ok::<_, laravel::Error>(())
+        })
+        .await
+        .unwrap();
+
+        let query = r#"{
+            parents {
+                id
+                first: selected(first: 1) { data { id pivot { label } } paginatorInfo { total count } }
+                second: selected(first: 1, page: 2) { data { id pivot { label } } paginatorInfo { total count } }
+                beyond: selected(first: 1, page: 3) { data { id pivot { label } } paginatorInfo { total count } }
+                countOnly: selected(first: 0) { data { id pivot { label } } paginatorInfo { total count } }
+            }
+        }"#;
+        let empty = json!({"data":[], "paginatorInfo":{"total":0,"count":0}});
+        let count_only = json!({"data":[], "paginatorInfo":{"total":2,"count":0}});
+        let expected = json!({"parents":[
+            {"id":"1",
+                "first":{"data":[{"id":"10","pivot":{"label":"p1-r10"}}],"paginatorInfo":{"total":2,"count":1}},
+                "second":{"data":[{"id":"40","pivot":{"label":"p1-r40"}}],"paginatorInfo":{"total":2,"count":1}},
+                "beyond":count_only,"countOnly":count_only},
+            {"id":"2",
+                "first":{"data":[{"id":"40","pivot":{"label":"p2-r40"}}],"paginatorInfo":{"total":2,"count":1}},
+                "second":{"data":[{"id":"50","pivot":{"label":"p2-r50"}}],"paginatorInfo":{"total":2,"count":1}},
+                "beyond":count_only,"countOnly":count_only},
+            {"id":"3","first":empty,"second":empty,"beyond":empty,"countOnly":empty},
+            {"id":"4","first":empty,"second":empty,"beyond":empty,"countOnly":empty}
+        ]});
+        app.graphql(query)
+            .await
+            .assert_graphql_ok()
+            .assert_json_path("data", expected);
     }
 }
